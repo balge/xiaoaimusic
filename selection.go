@@ -11,12 +11,17 @@ import (
 
 // Match the entire request so a title like “我想听歌声与微笑” stays intact.
 var genericSong = regexp.MustCompile(`^(请|麻烦)?(帮我|给我)?(随便|随机)?(我想听|我要听|想听|听|来|播放|放|播|点|选|推荐)(一?首|一?点|点儿|几首|一?些|个|段)?(好听的|好听点的|随机的)?(歌曲|歌|音乐|曲子)(听听|吧|呀|啊|呗|好吗|可以吗)?$`)
-var genericShort = regexp.MustCompile(`^(请|麻烦)?(帮我|给我)?(随便|随机)?(来一首|来首|放一首|播一首|听一首|播放一首|点一首|随便听听|随便听|随机听|随机播放|随机放|随便放|我想听首歌|我想听一首|我想听听歌)(吧|呀|啊|呗)?$`)
+var genericShort = regexp.MustCompile(`^(请|麻烦)?(帮我|给我)?(随便|随机)?((来|放|播|播放|点|听|我想听|我要听)(一?首|几首)(好听的|好听点的)?|(来|放|播|播放)一?点好听的|我想听|我要听|(我想听听|我要听听)(歌|音乐)|(随便|随机)(来点|放点|听听|听|播放|放))(吧|呀|啊|呗)?$`)
 var otherAudio = regexp.MustCompile(`^(今天的|今日|最新|早间|晚间|一段|一个|儿童)?(新闻|天气|预报|广播|电台|播客|相声|评书|故事|有声书|小说|闹钟|时间|笑话|白噪音|英语课|电视|视频|电影)`)
 
 type choice struct {
 	track  Track
 	reason string
+}
+
+func testToneRequest(q string) bool {
+	name := norm(q)
+	return name == "音箱测试音" || name == "小爱播放的音箱测试音"
 }
 
 func sameSong(a, b Track) bool {
@@ -60,7 +65,7 @@ func (a *App) choices(ctx context.Context, q string, found, queue []Track, curre
 		var repeat []choice
 		onlineEnabled := a.hasSource()
 		quality := envDefault(a.get("quality"), "320k")
-		allowTest := norm(q) == "音箱测试音" || norm(q) == "小爱播放的音箱测试音"
+		allowTest := testToneRequest(q)
 		offer := func(t Track, why string) bool {
 			if ctx.Err() != nil {
 				return false
@@ -243,6 +248,9 @@ func (p *Player) resolveGroup(ctx, playback context.Context, rows []Track) (*Str
 }
 
 func (p *Player) selectVoice(ctx context.Context, q, label string, found []Track, start time.Time) (*Stream, string, error) {
+	return p.selectVoiceFor(ctx, ctx, q, label, found, start)
+}
+func (p *Player) selectVoiceFor(ctx, playback context.Context, q, label string, found []Track, start time.Time) (*Stream, string, error) {
 	artist := requestedArtist(q, found)
 	limit := 2*p.a.platformTimeout() + 500*time.Millisecond
 	budget, cancel := context.WithTimeout(ctx, limit)
@@ -282,7 +290,7 @@ func (p *Player) selectVoice(ctx context.Context, q, label string, found []Track
 			sites = append(sites, item.Platform)
 		}
 		p.log(label, c.reason+" · "+strings.Join(sites, "+")+" · "+t.Artist+" / "+t.Title, start)
-		stream, src, err := p.resolveGroup(budget, ctx, group)
+		stream, src, err := p.resolveGroup(budget, playback, group)
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}

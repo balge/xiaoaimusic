@@ -12,13 +12,14 @@ func (p *Player) voicePool(ctx context.Context, q string) []Track {
 		return p.a.voiceSearch(ctx, q)
 	}
 	p.mu.Lock()
-	rows := append(p.a.local(), p.queue...)
+	library := p.a.local()
+	rows := append(library, p.queue...)
 	var current Track
 	if p.pos >= 0 && p.pos < len(p.queue) {
 		current = p.queue[p.pos]
 	}
 	p.mu.Unlock()
-	if p.a.hasSource() && len(rows) < 7 {
+	if len(library) == 1 && len(rows) < 7 && p.a.hasSource() {
 		seeds := []string{"孙燕姿", "陈奕迅", "周杰伦", "林俊杰", "五月天", "王菲", "邓紫棋", "朴树"}
 		rows = append(rows, p.a.search(ctx, seeds[rand.IntN(len(seeds))])...)
 	}

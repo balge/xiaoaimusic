@@ -85,7 +85,7 @@ func (p *Player) setOutput(v Request) error {
 	default:
 		return fail("不支持的输出模式")
 	}
-	if p.path != "" || p.status == "正在查找" {
+	if p.path != "" || p.starting() {
 		return fail("请先停止播放，再切换输出")
 	}
 	p.output, p.sink = v.Value, v.Name
@@ -108,6 +108,7 @@ func (a *App) register(s *Stream) string {
 }
 func (p *Player) startOutput(s *Stream, source string) error {
 	o := p.session
+	var dispatch *Stream
 	if o == nil {
 		ctx, cancel := context.WithCancel(p.ctx)
 		o = &outputSession{p: p, ctx: ctx, close: cancel, attached: make(chan struct{})}
@@ -125,11 +126,17 @@ func (p *Player) startOutput(s *Stream, source string) error {
 			transport := &Stream{ctx: ctx, p: p, radio: o, mp3: true, label: s.label, t: s.t, start: s.start, exp: time.Now().Add(24 * time.Hour), first: make(chan struct{})}
 			o.transport = transport
 			p.path = p.a.register(transport)
-			if err := p.dispatch(transport, false); err != nil {
+			if p.startup != nil {
+				dispatch = transport
+			} else if err := p.dispatch(transport, false); err != nil {
 				return err
 			}
 		}
-		go o.run()
+		var timeout <-chan time.Time
+		if p.startup == nil {
+			timeout = time.After(6 * time.Second)
+		}
+		go o.run(timeout)
 	}
 	song := &songFrames{stream: s, frames: make(chan pcmFrame, 15)}
 	o.song = song
@@ -140,6 +147,13 @@ func (p *Player) startOutput(s *Stream, source string) error {
 	}
 	p.log(s.label, mode+" · "+source, s.start)
 	go song.decode()
+	// A speaker may wait for audio before acknowledging the cloud call.
+	// Release the device lock in dispatch only after wiring up the decoder.
+	if dispatch != nil {
+		if err := p.dispatch(dispatch, false); err != nil && !o.listener.Load() {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -253,10 +267,21 @@ func (o *outputSession) serve(w *audioWriter, r *http.Request) {
 				return
 			}
 			_ = rc.Flush()
+			o.confirmAudio()
 		}
 		if e != nil {
 			return
 		}
+	}
+}
+
+// Silence while looking up a song must not complete voice startup.
+func (o *outputSession) confirmAudio() {
+	p := o.p
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.session == o && p.startup != nil && o.song != nil && o.song.first && p.started(time.Now()) {
+		p.status = "播放中"
 	}
 }
 func (o *outputSession) fail(message string) {
@@ -266,16 +291,20 @@ func (o *outputSession) fail(message string) {
 	if p.session != o || o.ctx.Err() != nil {
 		return
 	}
-	p.log(p.pendingLabel, message, time.Now())
-	p.invalidate()
-	p.status = message
+	if p.startup != nil && o.song == nil {
+		// The previous connection can disappear while selecting a replacement.
+		p.closeOutput()
+		p.log(p.pendingLabel, message+" · 新曲将重新连接", p.startup.start)
+		return
+	}
+	p.failed(p.pendingLabel, message, time.Now())
 }
-func (o *outputSession) run() {
+func (o *outputSession) run(timeout <-chan time.Time) {
 	select {
 	case <-o.ctx.Done():
 		return
 	case <-o.attached:
-	case <-time.After(6 * time.Second):
+	case <-timeout:
 		o.fail("连续流未连接，请检查音箱或改用兼容模式")
 		return
 	}
@@ -349,13 +378,11 @@ func (o *outputSession) nextFrame() ([]byte, *songFrames, bool) {
 	select {
 	case frame, ok := <-song.frames:
 		if frame.err != nil {
-			p.log(s.label, frame.err.Error(), s.start)
-			p.invalidate()
-			p.status = frame.err.Error()
+			p.failed(s.label, frame.err.Error(), s.start)
 			return nil, nil, false
 		}
 		if !ok {
-			if n := p.successor(); s.t.ID != "@test" && n < len(p.queue) {
+			if n := p.successor(); p.startup == nil && s.t.ID != "@test" && n < len(p.queue) {
 				p.pos = n
 				p.persist()
 				p.log(s.label, "自动续播 · "+p.queue[n].Artist+" / "+p.queue[n].Title, s.start)
@@ -374,7 +401,7 @@ func (o *outputSession) nextFrame() ([]byte, *songFrames, bool) {
 		if song.last.IsZero() {
 			song.last = time.Now()
 		}
-		if time.Since(song.last) > 10*time.Second {
+		if p.startup == nil && time.Since(song.last) > 10*time.Second {
 			p.invalidate()
 			p.status = "解码或上游超时"
 			p.log(s.label, p.status, s.start)
@@ -390,7 +417,12 @@ func (o *outputSession) advance(song *songFrames, n int) {
 		return
 	}
 	p.elapsed += int64(n) / 192
-	p.status = "播放中"
+	if o.sink != "" {
+		p.started(time.Now())
+	}
+	if p.startup == nil {
+		p.status = "播放中"
+	}
 	if song.first {
 		return
 	}
@@ -418,8 +450,9 @@ func (o *outputSession) finish(song *songFrames) {
 		p.path = ""
 		if o.song != nil {
 			if e := p.startOutput(o.song.stream, "重新连接"); e != nil {
-				p.invalidate()
-				p.status = e.Error()
+				if p.serial == o.song.stream.gen {
+					p.failed(o.song.stream.label, e.Error(), o.song.stream.start)
+				}
 			}
 		}
 		return

@@ -741,7 +741,7 @@ function Home({ logout }) {
                 />
               </label>
               <label>
-                平台超时（秒）
+                起播超时（秒）
                 <input
                   required
                   type="number"
@@ -754,7 +754,7 @@ function Home({ logout }) {
               </label>
               <p>
                 默认 10 秒，可设 1–120
-                秒。每轮搜索和解析分别计时。等待时可停止或重新点歌。
+                秒。音箱语音点歌从收到口令到起播共用这段时间。超时后尝试恢复音箱原生播放。等待时可停止或重新点歌。
               </p>
               <label>
                 首选音质

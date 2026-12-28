@@ -2,9 +2,9 @@
 
 在家庭 NAS 上运行的小爱音箱点歌服务。小爱负责识别语音，NAS 负责选歌、管理每台音箱的队列，并通过局域网提供音频。手机浏览器可以点歌、切换音箱、调音量和查看播放记录。
 
-**0.1.5 家庭试用版** · [部署与升级](docs/deploy.md) · [验收与限制](docs/acceptance.md) · [方案评审](docs/analysis.md) · [特别鸣谢](#特别鸣谢)
+**0.1.6 家庭试用版** · [部署与升级](docs/deploy.md) · [验收与限制](docs/acceptance.md) · [方案评审](docs/analysis.md) · [特别鸣谢](#特别鸣谢)
 
-**0.1.5 更新**　支持按口令生成最多五首的歌单、同版跨平台并行解析、可配置的平台超时和容器控制的连续播放。主动推送需要宿主机已有目标音箱的音频输出端点。未配置端点的 OH2 默认使用 HTTP 连续流，仍需要音箱建立连接。
+**0.1.6 更新**　实体音箱语音点歌从容器收到口令起共用一个起播时限。默认 10 秒内由容器尝试播放，到期仍未起播才尝试恢复音箱原生播放。主动推送需要宿主机已有目标音箱的音频输出端点。未配置端点的 OH2 默认使用 HTTP 连续流，仍需要音箱建立连接。
 
 第一次使用，建议先用内置的 **2 秒测试音** 跑通浏览器和音箱，再接入自己的曲库。测试音无需添加第三方音源。仓库不包含平台歌曲、第三方音源脚本、订阅地址或小米账号凭据。
 
@@ -22,20 +22,20 @@ cd xiaoaimusic
 ./build.sh
 ```
 
-[compose.yaml](compose.yaml) 设置了 `pull_policy: never`，启动前需在**运行服务的机器**上有本地镜像 `xiaoaimusic:0.1.5`。如果直接在 NAS 构建，可以跳到「启动并查看日志」。
+[compose.yaml](compose.yaml) 设置了 `pull_policy: never`，启动前需在**运行服务的机器**上有本地镜像 `xiaoaimusic:0.1.6`。如果直接在 NAS 构建，可以跳到「启动并查看日志」。
 
 ### 电脑构建，NAS 运行
 
 在构建电脑上导出镜像。已有同版本离线包可以跳过构建和导出。
 
 ```sh
-docker save -o xiaoaimusic-0.1.5-linux-amd64.tar xiaoaimusic:0.1.5
+docker save -o xiaoaimusic-0.1.6-linux-amd64.tar xiaoaimusic:0.1.6
 ```
 
 把 tar 和 `compose.yaml` 放进 NAS 的同一个目录。在该目录运行以下命令导入镜像。
 
 ```sh
-docker load -i xiaoaimusic-0.1.5-linux-amd64.tar
+docker load -i xiaoaimusic-0.1.6-linux-amd64.tar
 ```
 
 使用绿联 Docker 和 Dockge 时，也可在「本地镜像」导入 tar，在 Dockge 新建项目 `xiaoaimusic`，粘贴 `compose.yaml` 内容并启动。首次设置码见该项目的容器日志。
@@ -61,7 +61,7 @@ docker compose logs --tail 50 xiaoaimusic
 | 设置项 | 示例 | 如何选择 |
 | --- | --- | --- |
 | 音箱取流地址 | `http://192.168.1.100:18765` | 填音箱能访问的 NAS 私网 IP 和对外端口。使用 HTTP，末尾不加斜杠。不要填 localhost、容器地址、域名或管理后台路径。 |
-| 平台超时（秒） | `10` | 可填 1–120 的整数。搜索和解析按轮分别计时，网络较慢可调至 15 或 20 秒。保存后对新请求生效，重启保留。 |
+| 起播超时（秒） | `10` | 可填 1–120 的整数。语音接管时搜索、解析、转码、下发和等待首包共用这段时间。保存后对新请求生效，重启保留。 |
 | 首选音质 | `320 kbps` | 网络较慢可选 `128 kbps`。OH2 使用 MP3，最高 320 kbps。其他机型按解码能力选择 FLAC。 |
 | 允许「播放…」口令 | 默认关闭 | 要说「播放晴天」就勾选。关闭时可说「我想听晴天」或「播放歌曲晴天」。 |
 
@@ -110,7 +110,7 @@ docker compose logs --tail 50 xiaoaimusic
 
 | 想做什么 | 可以这样说 |
 | --- | --- |
-| 随机歌单 | 我要听歌、放一首歌、放一首好听的歌、我想听歌、随便放一首 |
+| 随机歌单 | 我要听歌、放一首歌、放一首好听的歌、我想听歌、随便放一首、放首好听的 |
 | 指定歌曲 | 我想听晴天、来一首天使的翅膀 |
 | 指定歌手和歌曲 | 我想听周杰伦的晴天 |
 | 连续听某位歌手 | 放一首周杰伦的歌、我想听安琥的歌 |
@@ -121,11 +121,17 @@ docker compose logs --tail 50 xiaoaimusic
 
 语音只点歌名时，服务优先参考原唱标注和跨平台结果。找不到可播版本时会尝试相关或随机曲目。指定歌手后，回退限于该歌手。网页手选歌曲不会自动换歌。仅有测试音时，随机播放没有可选曲目。
 
+### 超时后音箱会怎么处理
+
+在「设置 → 起播超时（秒）」调整等待时间。接管新会话时，服务先尝试暂停原生播放。容器输出成功后取消倒计时，长歌不会被截断。提前用尽候选时显示「等待音箱回退」，到期后再检查音箱状态。等待期间可以停止或重新点歌。
+
+**回退只尝试恢复音箱保留的播放会话。** 如果音箱已停止、仍指向容器地址或无法确认暂停，服务会记录原因。恢复的曲目取决于设备保留的内容。查看「记录」中的「容器起播超时」和后续结果。详见[起播和回退条件](docs/deploy.md#选版与超时)。
+
 ## 6. 常见问题
 
 | 现象 | 先检查什么 |
 | --- | --- |
-| 启动提示找不到镜像 | 用 `docker image inspect xiaoaimusic:0.1.5` 检查当前机器。确认已执行构建或导入，且 Compose 标签一致。 |
+| 启动提示找不到镜像 | 用 `docker image inspect xiaoaimusic:0.1.6` 检查当前机器。确认已执行构建或导入，且 Compose 标签一致。 |
 | 构建时 npm 报缓存权限错误 | 在项目根目录执行 `npm_config_cache="$PWD/.work/npm-cache" ./build.sh`，使用独立缓存。 |
 | 网页能播，音箱不响 | 先向目标音箱发送测试音，检查取流地址、映射端口、NAS 防火墙、访客 Wi-Fi 和客户端隔离。 |
 | 说了口令但记录为空 | 核对小米账号、设备模式和 NAS 时间。用「模拟口令」区分语音轮询与选曲问题。 |
@@ -167,4 +173,5 @@ go run .
 | [Songloft](https://github.com/songloft-org/songloft) 与 [songloft-plugin-miot](https://github.com/songloft-org/songloft-plugin-miot) | 将音箱接入和播放服务分开设计 |
 | [LX Music](https://github.com/lyswhut/lx-music-desktop) 与 [项目文档](https://github.com/lyswhut/lx-music-doc) | 自定义源协议、平台标识和歌曲元数据 |
 | `lx-source` | 自建 HTTP 解析服务的接口形态 |
+| [MiService](https://github.com/Yonsm/MiService/blob/main/miservice/minaservice.py) | 小米音箱的暂停、状态查询和继续播放指令 |
 | [MiGPT](https://github.com/idootop/mi-gpt) 与 [MiGPT-Next](https://github.com/idootop/migpt-next) | 原生回答打断与语音播报时序 |

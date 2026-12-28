@@ -227,6 +227,12 @@ func (a *App) account(action string) error {
 	return nil
 }
 func (p *Player) send(cmd, arg string) (M, error) {
+	return p.sendContext(p.ctx, cmd, arg)
+}
+func (p *Player) sendContext(ctx context.Context, cmd, arg string) (M, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if p.mi == nil {
 		return nil, nil
 	}
@@ -256,7 +262,7 @@ func (p *Player) send(cmd, arg string) (M, error) {
 		Code int
 		Info string
 	}
-	e := p.mi.call(p.ctx, "/remote/ubus", url.Values{"method": {method}, "deviceId": {p.dev.ID}, "path": {"mediaplayer"}, "message": {enc(msg)}}, p.dev, &data)
+	e := p.mi.call(ctx, "/remote/ubus", url.Values{"method": {method}, "deviceId": {p.dev.ID}, "path": {"mediaplayer"}, "message": {enc(msg)}}, p.dev, &data)
 	if e != nil {
 		return nil, e
 	}
@@ -268,7 +274,7 @@ func (p *Player) send(cmd, arg string) (M, error) {
 	}
 	var info M
 	json.Unmarshal([]byte(data.Info), &info)
-	if method == "player_play_url" || method == "player_play_music" {
+	if method != "player_get_play_status" {
 		if code, ok := info["code"].(float64); ok && code != 0 {
 			log.Printf("miot method=%s info_code=%g", method, code)
 			return nil, fail("音箱未接受播放请求")

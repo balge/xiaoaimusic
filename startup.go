@@ -1,0 +1,134 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"time"
+)
+
+// Only a taken-over speaker request can hand back to native playback.
+// Protected by Player.mu. The startup deadline must never own the decoder
+// or the progressive download once the first audio has been delivered.
+type voiceStartup struct {
+	ctx             context.Context
+	cancel          context.CancelFunc
+	start, deadline time.Time
+	label           string
+	paused          bool
+	legacy          *Stream
+	commit          func()
+	reason          string
+}
+
+func (p *Player) starting() bool {
+	return p.status == "正在查找" || p.startup != nil || p.status == handingBack
+}
+
+func (p *Player) armStartup(start time.Time, label string) *voiceStartup {
+	deadline := start.Add(p.a.platformTimeout())
+	ctx, cancel := context.WithDeadline(p.ctx, deadline)
+	v := &voiceStartup{ctx: ctx, cancel: cancel, start: start, deadline: deadline, label: label}
+	p.startup = v
+	context.AfterFunc(ctx, func() {
+		if ctx.Err() == context.DeadlineExceeded {
+			p.expireStartup(v)
+		}
+	})
+	return v
+}
+func (p *Player) cancelStartup() {
+	if v := p.startup; v != nil {
+		p.startup = nil
+		v.cancel()
+	}
+}
+func (p *Player) started(at time.Time) bool {
+	if v := p.startup; v != nil {
+		if !at.Before(v.deadline) || v.reason != "" {
+			return false
+		}
+		p.cancelStartup()
+		if v.commit != nil {
+			v.commit()
+		}
+	}
+	return true
+}
+
+// Keep the original deadline on early failure. Close all container resources
+// immediately, so a late GET or decoder cannot claim this request.
+func (p *Player) failed(label, msg string, start time.Time) {
+	if v := p.startup; v != nil {
+		if v.reason != "" {
+			return
+		}
+		v.reason = msg
+		p.closeOutput()
+		if p.cancel != nil {
+			p.cancel()
+		}
+		p.status = "等待音箱回退"
+		p.log(v.label, msg+" · "+p.status, v.start)
+		return
+	}
+	p.invalidate()
+	p.status = msg
+	p.log(label, msg, start)
+}
+
+const handingBack = "正在回退音箱"
+
+func (p *Player) expireStartup(v *voiceStartup) {
+	p.mu.Lock()
+	if p.startup != v || p.ctx.Err() != nil || p.mode != "take" {
+		p.mu.Unlock()
+		return
+	}
+	// A GET can complete before the cloud acknowledges the dispatch.
+	if s := v.legacy; s != nil && s.delivered.Load() && p.started(s.firstAt) {
+		p.mu.Unlock()
+		return
+	}
+	reason := v.reason
+	if reason == "" {
+		reason = p.status
+		if v.legacy != nil {
+			reason = v.legacy.missing()
+		}
+	}
+	p.invalidate()
+	gen := p.serial
+	ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+	defer cancel()
+	p.cancel = cancel
+	p.status = handingBack
+	p.log(v.label, "容器起播超时 · "+reason+" · "+handingBack, v.start)
+	p.mu.Unlock()
+
+	// Never blindly send play: the device could already be playing, have
+	// stopped, or still point at our cancelled HTTP stream.
+	info, err := p.sendContext(ctx, "status", "")
+	result := "音箱回退失败 · 未确认原生暂停状态"
+	switch {
+	case err != nil:
+		result = "音箱回退失败 · " + err.Error()
+	case strings.Contains(enc(info), "/stream/"):
+		result = "音箱回退失败 · 音箱仍指向容器地址"
+	case str(info["status"]) == "1":
+		result = "已交还音箱 · 设备报告播放中"
+	case str(info["status"]) == "2" && v.paused:
+		if _, e := p.sendContext(ctx, "play", "voice_timeout"); e != nil {
+			result = "音箱回退失败 · " + e.Error()
+		} else {
+			result = "已请求音箱恢复原生播放"
+		}
+	case str(info["status"]) == "0" || str(info["status"]) == "3":
+		result = "音箱已停止 · 无可恢复的原生播放"
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.serial == gen && p.ctx.Err() == nil {
+		p.status = result
+		p.log(v.label, result, v.start)
+	}
+}

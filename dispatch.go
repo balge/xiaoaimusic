@@ -44,8 +44,8 @@ func playbackMethod(model string, alternate bool) string {
 	return "player_play_url"
 }
 
-// Called with the device lock held. The gateway never takes that lock, even
-// if the speaker requests data before the command is acknowledged.
+// Called with the device lock held. Voice dispatch releases it during
+// cloud I/O so a replacement, stop or deadline can cancel a pending call.
 func (p *Player) dispatch(s *Stream, alternate bool) error {
 	if p.mi == nil {
 		return nil
@@ -61,7 +61,21 @@ func (p *Player) dispatch(s *Stream, alternate bool) error {
 	if alternate {
 		cmd = "alternate"
 	}
-	_, e = p.send(cmd, base+p.path)
+	addr := base + p.path
+	if v := p.startup; v != nil {
+		gen := p.serial
+		p.mu.Unlock()
+		_, e = p.sendContext(v.ctx, cmd, addr)
+		p.mu.Lock()
+		if gen != p.serial {
+			return fail("播放任务已取消")
+		}
+		if s.delivered.Load() {
+			return nil
+		}
+	} else {
+		_, e = p.send(cmd, addr)
+	}
 	if e != nil {
 		p.log(envDefault(s.label, s.t.Title), method+" · "+e.Error(), s.start)
 	}
@@ -91,6 +105,9 @@ func (p *Player) waitFirst(s *Stream, alternate bool) bool {
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			if p.serial != s.gen || s.ctx.Err() != nil {
+				return false
+			}
+			if !p.started(s.firstAt) {
 				return false
 			}
 			if alternate {
@@ -124,6 +141,10 @@ func (p *Player) waitFirst(s *Stream, alternate bool) bool {
 				alternate = true
 				p.log(envDefault(s.label, s.t.Title), fmt.Sprintf("%s 未发出首包，切换 %s", playbackMethod(p.dev.Model, false), playbackMethod(p.dev.Model, true)), s.start)
 				err := p.dispatch(s, true)
+				if s.gen != p.serial {
+					p.mu.Unlock()
+					return false
+				}
 				if err == nil || s.delivered.Load() {
 					p.mu.Unlock()
 					timer.Reset(delay)
@@ -131,10 +152,13 @@ func (p *Player) waitFirst(s *Stream, alternate bool) bool {
 				}
 				reason = err.Error()
 			}
-			p.status = "取流超时 · " + reason
-			p.log(envDefault(s.label, s.t.Title), p.status, s.start)
+			if p.startup != nil {
+				// The shared deadline handles a missing GET even after a retry.
+				p.mu.Unlock()
+				continue
+			}
+			p.failed(envDefault(s.label, s.t.Title), "取流超时 · "+reason, s.start)
 			log.Printf("stream device=%q timeout=%q", p.dev.Name, reason)
-			p.invalidate()
 			p.mu.Unlock()
 			return false
 		}

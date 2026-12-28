@@ -251,7 +251,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request, v Request) (any, error
 		}
 		if v.Timeout != nil {
 			if *v.Timeout < 1 || *v.Timeout > 120 {
-				return nil, fail("平台超时须为 1 到 120 秒")
+				return nil, fail("起播超时须为 1 到 120 秒")
 			}
 			a.set("timeout", strconv.Itoa(*v.Timeout))
 		}
