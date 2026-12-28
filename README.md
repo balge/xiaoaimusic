@@ -14,6 +14,12 @@
 
 当前构建目标为 **Linux amd64**，适用于绿联 DXP2800 等 x86-64 NAS。准备好 Docker 和 Docker Compose v2。默认使用 TCP 端口 `18765`，请让音箱和管理手机都能访问 NAS 的这个端口。建议只在可信局域网内使用。
 
+**直接拉取公开镜像**　无需登录 GitHub 或配置访问令牌。以下命令只下载镜像，启动和升级见下方在线部署步骤。
+
+```sh
+docker pull ghcr.io/balge/xiaoaimusic:latest
+```
+
 ### 方式 A · 下载自动构建的离线包
 
 适合使用绿联 Docker、Dockge 或无法直接访问 GHCR 的 NAS。无需安装 Go、Node.js 或 Git。
@@ -181,7 +187,7 @@ docker compose logs --tail 50 xiaoaimusic
 
 发布版本前同步更新根目录 `package.json`、`package-lock.json` 和 `compose.yaml` 的版本。标签必须与包版本一致。只推送到 `main` 不会生成数字版本标签。需要重新生成过期的离线包时，可手动运行工作流。
 
-工作流使用 GitHub 内置的 `GITHUB_TOKEN`，仅发布任务申请 `packages: write`。首次发布后，仓库所有者需要检查 **Packages → xiaoaimusic → Package settings** 中的可见性。公开仓库的镜像包也可能是私有的。如需匿名拉取，请按 [GitHub 包可见性说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) 将镜像包设为 Public。
+工作流使用 GitHub 内置的 `GITHUB_TOKEN`，仅发布任务申请 `packages: write`。如果你在自己的仓库启用此工作流，请将 Compose 覆盖文件中的镜像地址换成自己的地址。首次发布后，检查 **Packages → xiaoaimusic → Package settings** 中的可见性。公开仓库的镜像包也可能是私有的。如需匿名拉取，请按 [GitHub 包可见性说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) 将镜像包设为 Public。
 
 ## 本地开发
 
