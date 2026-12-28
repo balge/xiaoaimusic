@@ -1,0 +1,127 @@
+name: Build and publish image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build Linux amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Check version and Compose configuration
+        id: version
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag must match package.json (v$version)"
+            exit 1
+          fi
+          test "$(docker compose config --images)" = "xiaoaimusic:$version"
+          docker compose -f compose.yaml -f compose.ghcr.yaml -f compose.audio.yaml config -q
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install FFmpeg for audio tests
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+      - name: Build web app, run Go tests and build image
+        run: |
+          ./build.sh
+          go vet ./...
+      - name: Check container health
+        env:
+          COMPOSE_PROJECT_NAME: smoke-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          trap 'docker compose down -v' EXIT
+          docker compose up -d --wait --wait-timeout 90
+          docker compose exec -T xiaoaimusic ffmpeg -version
+      - name: Export offline bundle
+        if: github.event_name != 'pull_request'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir bundle
+          docker save -o "bundle/xiaoaimusic-$VERSION-linux-amd64.tar" "xiaoaimusic:$VERSION"
+          cp compose.yaml compose.audio.yaml bundle/
+          cp docs/deploy.md bundle/安装说明.md
+          cd bundle
+          sha256sum *.tar *.yaml *.md > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: xiaoaimusic-${{ steps.version.outputs.version }}-linux-amd64
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+
+  publish:
+    name: Publish tested image to GHCR
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: xiaoaimusic-${{ needs.build.outputs.version }}-linux-amd64
+      - name: Verify and load the tested image
+        run: |
+          sha256sum -c SHA256SUMS
+          docker load -i "xiaoaimusic-$VERSION-linux-amd64.tar"
+      - name: Push commit and release tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=("sha-$GITHUB_SHA")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tags+=("$VERSION")
+          else
+            head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+            if [[ "$head_sha" == "$GITHUB_SHA" ]]; then
+              tags+=(latest)
+            fi
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          for tag in "${tags[@]}"; do
+            docker tag "xiaoaimusic:$VERSION" "$image:$tag"
+            docker push "$image:$tag"
+            echo "\`docker pull $image:$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done

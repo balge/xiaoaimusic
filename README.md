@@ -1,5 +1,7 @@
 # LX 小爱播放 · xiaoaimusic
 
+[![镜像构建](https://github.com/balge/xiaoaimusic/actions/workflows/image.yml/badge.svg?branch=main)](https://github.com/balge/xiaoaimusic/actions/workflows/image.yml) · [下载离线包](https://github.com/balge/xiaoaimusic/actions/workflows/image.yml) · [GHCR 镜像](https://github.com/users/balge/packages/container/package/xiaoaimusic)
+
 在家庭 NAS 上运行的小爱音箱点歌服务。小爱负责识别语音，NAS 负责选歌、管理每台音箱的队列，并通过局域网提供音频。手机浏览器可以点歌、切换音箱、调音量和查看播放记录。
 
 **0.1.6 家庭试用版** · [部署与升级](docs/deploy.md) · [验收与限制](docs/acceptance.md) · [方案评审](docs/analysis.md) · [特别鸣谢](#特别鸣谢)
@@ -12,38 +14,56 @@
 
 当前构建目标为 **Linux amd64**，适用于绿联 DXP2800 等 x86-64 NAS。准备好 Docker 和 Docker Compose v2。默认使用 TCP 端口 `18765`，请让音箱和管理手机都能访问 NAS 的这个端口。建议只在可信局域网内使用。
 
-### 从 GitHub 源码构建
+### 方式 A · 下载自动构建的离线包
 
-在装有 Git、Go 1.26.2、Node.js 22.16+（22.x）、npm 和 Docker 的电脑上执行。构建脚本会安装依赖、构建网页、运行 Go 测试并生成镜像。若在 Apple Silicon 上构建，请启用 Docker 的 amd64 模拟支持。
+适合使用绿联 Docker、Dockge 或无法直接访问 GHCR 的 NAS。无需安装 Go、Node.js 或 Git。
+
+1. 登录 GitHub，打开 [Actions 镜像构建记录](https://github.com/balge/xiaoaimusic/actions/workflows/image.yml)，选择 `main` 上最近一次构建成功的运行。
+2. 在页面底部 **Artifacts** 下载 `xiaoaimusic-<版本>-linux-amd64`，解压到 NAS。每个包保留 14 天。
+3. 在绿联 Docker 的「本地镜像」导入解压出的 `.tar`。在 Dockge 新建项目 `xiaoaimusic`，粘贴包内的 `compose.yaml` 并启动。已有项目请保留原项目名、卷、端口和曲库挂载，仅更新镜像标签并重新部署。
+
+也可以在 NAS 终端进入解压目录，核对校验和后加载镜像。下面以 0.1.6 为例，文件名以下载包为准。
+
+```sh
+sha256sum -c SHA256SUMS
+docker load -i xiaoaimusic-0.1.6-linux-amd64.tar
+docker compose up -d
+```
+
+### 方式 B · 从 GHCR 在线部署
+
+镜像地址为 `ghcr.io/balge/xiaoaimusic:latest`。使用 [compose.yaml](compose.yaml) 和 [compose.ghcr.yaml](compose.ghcr.yaml) 两个文件。首次部署可在 NAS 终端执行以下命令。
+
+```sh
+mkdir -p xiaoaimusic && cd xiaoaimusic
+curl -fSLO https://raw.githubusercontent.com/balge/xiaoaimusic/main/compose.yaml
+curl -fSLO https://raw.githubusercontent.com/balge/xiaoaimusic/main/compose.ghcr.yaml
+docker compose -f compose.yaml -f compose.ghcr.yaml up -d --pull always
+```
+
+- **更新**时在原目录重复最后一条命令。仅重启容器不会拉取新镜像。
+- **固定或回退版本**时，在项目的 `.env` 中设置 `XIAOAIMUSIC_TAG=sha-完整提交号`，也可以填已发布的版本号。可用标签见 [GHCR 镜像页](https://github.com/users/balge/packages/container/package/xiaoaimusic)。删除该设置可恢复跟踪 `latest`。
+- **Dockge 单文件项目**可将原服务的 `image` 改为 `ghcr.io/balge/xiaoaimusic:latest`，将 `pull_policy: never` 改为 `pull_policy: always`，保留原挂载和端口。
+- 需要主动推送时，在 `up` 前再加 `-f compose.audio.yaml`，先按[音频端点说明](docs/deploy.md#选择播放输出)配置宿主机。
+
+### 方式 C · 从源码构建
+
+在装有 Git、Go 1.26.2、Node.js 22.16+（22.x）、npm、FFmpeg 和 Docker 的电脑上执行。若在 Apple Silicon 上构建，请启用 Docker 的 amd64 模拟支持。
 
 ```sh
 git clone https://github.com/balge/xiaoaimusic.git
 cd xiaoaimusic
 ./build.sh
-```
-
-[compose.yaml](compose.yaml) 设置了 `pull_policy: never`，启动前需在**运行服务的机器**上有本地镜像 `xiaoaimusic:0.1.6`。如果直接在 NAS 构建，可以跳到「启动并查看日志」。
-
-### 电脑构建，NAS 运行
-
-在构建电脑上导出镜像。已有同版本离线包可以跳过构建和导出。
-
-```sh
-docker save -o xiaoaimusic-0.1.6-linux-amd64.tar xiaoaimusic:0.1.6
-```
-
-把 tar 和 `compose.yaml` 放进 NAS 的同一个目录。在该目录运行以下命令导入镜像。
-
-```sh
-docker load -i xiaoaimusic-0.1.6-linux-amd64.tar
-```
-
-使用绿联 Docker 和 Dockge 时，也可在「本地镜像」导入 tar，在 Dockge 新建项目 `xiaoaimusic`，粘贴 `compose.yaml` 内容并启动。首次设置码见该项目的容器日志。
-
-### 启动并查看日志
-
-```sh
 docker compose up -d
+```
+
+脚本从 `package.json` 读取版本，安装依赖、构建网页、运行 Go 测试并生成本地镜像。基础 [compose.yaml](compose.yaml) 保留 `pull_policy: never`，可直接使用本地构建或导入的镜像。若在电脑构建后转到 NAS 运行，执行 `docker save -o xiaoaimusic-0.1.6-linux-amd64.tar xiaoaimusic:0.1.6`，将 tar 和 `compose.yaml` 一起复制到 NAS，按方式 A 导入。
+
+### 查看状态和首次设置码
+
+在项目目录执行以下命令，Dockge 用户也可以直接查看容器状态和日志。
+
+```sh
 docker compose ps
 docker compose logs --tail 50 xiaoaimusic
 ```
@@ -132,6 +152,7 @@ docker compose logs --tail 50 xiaoaimusic
 | 现象 | 先检查什么 |
 | --- | --- |
 | 启动提示找不到镜像 | 用 `docker image inspect xiaoaimusic:0.1.6` 检查当前机器。确认已执行构建或导入，且 Compose 标签一致。 |
+| GHCR 返回 denied 或 unauthorized | 确认包已发布并允许当前用户拉取，或直接下载 Actions 离线包。 |
 | 构建时 npm 报缓存权限错误 | 在项目根目录执行 `npm_config_cache="$PWD/.work/npm-cache" ./build.sh`，使用独立缓存。 |
 | 网页能播，音箱不响 | 先向目标音箱发送测试音，检查取流地址、映射端口、NAS 防火墙、访客 Wi-Fi 和客户端隔离。 |
 | 说了口令但记录为空 | 核对小米账号、设备模式和 NAS 时间。用「模拟口令」区分语音轮询与选曲问题。 |
@@ -146,6 +167,21 @@ docker compose logs --tail 50 xiaoaimusic
 - 升级前先停服务并配套备份 `library` 和 `keys` 两个卷。前者挂载到 `/data`，保存数据库、队列、音源和缓存。后者挂载到 `/keys`，保存解密所需的密钥。
 - 导入或构建新镜像后，在原项目中更新镜像标签并执行 `docker compose up -d`。保留项目名、卷和自定义端口，避免执行会删除卷的 `docker compose down -v`。
 - 管理页面默认使用 HTTP，请勿直接映射到公网。实体音箱接入依赖小米云，在线搜索会发送检索词，使用 HTTP 输出时会向小米云提交供音箱取流的临时地址。
+
+## GitHub Actions 自动构建
+
+[镜像工作流](.github/workflows/image.yml) 与本地共用 `./build.sh`。通过 Go 测试、`go vet` 和容器健康检查后，工作流导出 Linux amd64 镜像及 Compose 文件、安装说明和 SHA256 校验清单。发布任务校验并加载同一个 tar，再推送到 GHCR。
+
+| 触发方式 | 产物 |
+| --- | --- |
+| 向 `main` 提交 Pull Request | 运行构建和检查，不上传镜像 |
+| 推送到 `main` | 离线包、`sha-<完整提交号>`，当前分支最新提交还会更新 `latest` |
+| 推送 `vX.Y.Z` 标签 | 离线包、`sha-<完整提交号>` 和 `X.Y.Z`，保留原有 `latest` |
+| 在 Actions 点击 **Run workflow** | 选择 `main` 或版本标签时按上表发布，其他分支只生成离线包 |
+
+发布版本前同步更新根目录 `package.json`、`package-lock.json` 和 `compose.yaml` 的版本。标签必须与包版本一致。只推送到 `main` 不会生成数字版本标签。需要重新生成过期的离线包时，可手动运行工作流。
+
+工作流使用 GitHub 内置的 `GITHUB_TOKEN`，仅发布任务申请 `packages: write`。首次发布后，仓库所有者需要检查 **Packages → xiaoaimusic → Package settings** 中的可见性。公开仓库的镜像包也可能是私有的。如需匿名拉取，请按 [GitHub 包可见性说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) 将镜像包设为 Public。
 
 ## 本地开发
 

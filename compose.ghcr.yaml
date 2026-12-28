@@ -1,0 +1,5 @@
+# Use with compose.yaml to pull a published image instead of the local tar.
+services:
+  xiaoaimusic:
+    image: ghcr.io/balge/xiaoaimusic:${XIAOAIMUSIC_TAG:-latest}
+    pull_policy: missing
