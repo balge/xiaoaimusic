@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +22,8 @@ import (
 )
 
 type Stream struct {
+	label                         string
+	radio                         *outputSession
 	growing                       *growingMP3
 	completeUntil                 atomic.Int64
 	probeSent                     atomic.Bool
@@ -96,7 +100,7 @@ func (a *App) resolveModel(ctx, playback context.Context, t Track, mp3 bool) (*S
 			return s, "缓存 · " + quality, nil
 		}
 	}
-	budget, cancel := context.WithTimeout(ctx, 21*time.Second)
+	budget, cancel := context.WithTimeout(ctx, a.platformTimeout())
 	defer cancel()
 	var err error
 	for _, q := range qualities {
@@ -105,13 +109,7 @@ func (a *App) resolveModel(ctx, playback context.Context, t Track, mp3 bool) (*S
 		}
 		var name string
 		s.cache = cacheName(a.dir, t, q)
-		stage := budget
-		stop := func() {}
-		if mp3 && q == "320k" {
-			stage, stop = context.WithTimeout(budget, 7*time.Second)
-		}
-		name, err = a.raceSources(stage, s, t, q)
-		stop()
+		name, err = a.raceSources(budget, s, t, q)
 		if err == nil {
 			return s, name + " · " + q, nil
 		}
@@ -132,74 +130,115 @@ func (a *App) raceSources(ctx context.Context, s *Stream, t Track, quality strin
 	if len(sources) == 0 {
 		return "", fail("请先添加授权音源")
 	}
-	job, cancel := context.WithTimeout(ctx, 18*time.Second)
+	job, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
-	type result struct{ link, name, id string }
-	ch := make(chan result, len(sources))
+	type result struct {
+		link, name, id string
+		prepared       *Stream
+		reason         string
+	}
+	ch := make(chan result)
+	mp3, playback := s.mp3, s.ctx
 	for i, source := range sources {
 		workers.Go(func() {
-			if i >= 3 {
+			started := time.Now()
+			if i >= 3 || source.Bad > source.OK {
 				select {
-				case <-time.After(time.Duration(i) * 500 * time.Millisecond):
+				case <-time.After(150 * time.Millisecond):
 				case <-job.Done():
 					return
 				}
 			}
+			name := source.Name
+			if strings.ContainsAny(name, "/?=&") {
+				name = "来源-" + source.ID[:min(6, len(source.ID))]
+			}
+			log.Printf("resolve begin platform=%s source=%q quality=%s", t.Platform, name, quality)
 			link, e := source.parse(job, t, quality)
-			if e == nil && !s.mp3 {
+			r := result{link: link, name: name, id: source.ID}
+			if e == nil && mp3 {
+				// Each source owns its own temporary file. Only a complete startup
+				// buffer (or a completed small file) can win this race.
+				trial := &Stream{t: t, ctx: playback, mp3: true}
+				trial.file, e = a.prepareMP3(job, trial, link, "", quality)
+				r.prepared = trial
+			} else if e == nil {
 				probe, err := external(job, link, "GET", map[string]string{"Range": "bytes=0-1023"}, nil)
 				if err != nil {
 					e = err
 				} else {
-					ct := probe.Header.Get("Content-Type")
-					if probe.StatusCode != 206 && probe.StatusCode != 200 || !audioType(ct) {
-						e = fail("无可播媒体")
+					if probe.StatusCode != 206 && probe.StatusCode != 200 || !audioType(probe.Header.Get("Content-Type")) {
+						e = fmt.Errorf("无可播媒体 HTTP %d", probe.StatusCode)
 					}
 					probe.Body.Close()
 				}
 			}
-			if job.Err() != nil {
-				return
+			status := "ok"
+			if job.Err() == context.Canceled {
+				status = "cancelled"
+			} else {
+				if job.Err() == context.DeadlineExceeded {
+					e = job.Err()
+				}
+				if e != nil {
+					status = safeSourceError(e)
+					a.db.Exec("update sources set bad=bad+1 where id=?", source.ID)
+					r.link = ""
+					r.reason = name + " · " + status
+				}
 			}
-			if e != nil {
-				a.db.Exec("update sources set bad=bad+1 where id=?", source.ID)
-				link = ""
+			log.Printf("resolve end platform=%s source=%q quality=%s ms=%d result=%q", t.Platform, name, quality, time.Since(started).Milliseconds(), status)
+			select {
+			case ch <- r:
+			case <-job.Done():
+				if r.prepared != nil && r.prepared.growing != nil {
+					r.prepared.growing.cancel()
+				}
 			}
-			ch <- result{link, source.Name, source.ID}
 		})
 	}
+	var reasons []string
 	for range sources {
 		select {
 		case <-job.Done():
-			return "", fail("解析超时")
+			return "", fail("解析超时 · " + t.Platform)
 		case r := <-ch:
-			if r.link != "" {
-				if s.mp3 {
-					prefetch, stop := context.WithTimeout(job, 5*time.Second)
-					file, e := a.prepareMP3(prefetch, s, r.link, "", quality)
-					stop()
-					if e != nil {
-						if job.Err() != nil {
-							return "", fail("预缓存超时")
-						}
-						log.Printf("prepare source=%q quality=%s failed=%q", r.name, quality, e.Error())
-						a.db.Exec("update sources set bad=bad+1 where id=?", r.id)
-						continue
-					}
-					s.file = file
-					s.cache = file
-				} else {
-					s.remote = r.link
-				}
-				s.sourceID = r.id
-				a.db.Exec("update sources set ok=ok+1 where id=?", r.id)
-				return r.name, nil
+			if r.link == "" {
+				reasons = append(reasons, r.reason)
+				continue
 			}
+			if mp3 {
+				s.growing = r.prepared.growing
+				s.file = r.prepared.file
+				s.cache = s.file
+			} else {
+				s.remote = r.link
+			}
+			s.sourceID = r.id
+			cancel()
+			a.db.Exec("update sources set ok=ok+1 where id=?", r.id)
+			return r.name, nil
 		}
 	}
-	return "", fail("所有来源均不可用")
+	return "", fail("所有来源均不可用 · " + strings.Join(reasons[:min(3, len(reasons))], " / "))
+}
+func safeSourceError(e error) string {
+	if errors.Is(e, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var u *url.Error
+	if errors.As(e, &u) {
+		if u.Timeout() {
+			return "timeout"
+		}
+		return "上游连接失败"
+	}
+	if strings.ContainsAny(e.Error(), "/?=&") || len(e.Error()) > 100 {
+		return "来源请求失败"
+	}
+	return e.Error()
 }
 func audioType(ct string) bool {
 	return strings.HasPrefix(ct, "audio/") || strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "video/mp4")
@@ -220,6 +259,10 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s != nil && s.ctx.Err() == nil {
+		if s.radio != nil && time.Now().Before(s.exp) && (r.Method == "GET" || r.Method == "HEAD") {
+			s.radio.serve(tw, r)
+			return
+		}
 		s.gotRequest.Store(true)
 		if r.Method == "GET" {
 			s.gotGET.Store(true)
@@ -381,7 +424,7 @@ func (w *audioWriter) Write(b []byte) (int, error) {
 				p.a.db.Exec("insert into pulls(id,n) values(?,1) on conflict(id) do update set n=n+1", s.sourceID)
 			}
 			log.Printf("stream device=%q model=%q method=GET status=%d first_bytes=%d first_byte_ms=%d", p.dev.Name, p.dev.Model, w.status, n, s.firstAt.Sub(s.start).Milliseconds())
-			p.log(s.t.Title, "已发送首包", s.start)
+			p.log(envDefault(s.label, s.t.Title), "已发送首包", s.start)
 		})
 	}
 	return n, e

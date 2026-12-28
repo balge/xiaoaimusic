@@ -63,7 +63,7 @@ func (p *Player) dispatch(s *Stream, alternate bool) error {
 	}
 	_, e = p.send(cmd, base+p.path)
 	if e != nil {
-		p.log(s.t.Title, method+" · "+e.Error(), s.start)
+		p.log(envDefault(s.label, s.t.Title), method+" · "+e.Error(), s.start)
 	}
 	return e
 }
@@ -94,7 +94,7 @@ func (p *Player) waitFirst(s *Stream, alternate bool) bool {
 				return false
 			}
 			if alternate {
-				p.log(s.t.Title, fmt.Sprintf("切换 %s → %s 后已收到取流请求", playbackMethod(p.dev.Model, false), playbackMethod(p.dev.Model, true)), s.start)
+				p.log(envDefault(s.label, s.t.Title), fmt.Sprintf("切换 %s → %s 后已收到取流请求", playbackMethod(p.dev.Model, false), playbackMethod(p.dev.Model, true)), s.start)
 			}
 			if p.status == "等待拉流" {
 				if p.mi == nil {
@@ -122,7 +122,7 @@ func (p *Player) waitFirst(s *Stream, alternate bool) bool {
 			reason := s.missing()
 			if p.mi != nil && !alternate {
 				alternate = true
-				p.log(s.t.Title, fmt.Sprintf("%s 未发出首包，切换 %s", playbackMethod(p.dev.Model, false), playbackMethod(p.dev.Model, true)), s.start)
+				p.log(envDefault(s.label, s.t.Title), fmt.Sprintf("%s 未发出首包，切换 %s", playbackMethod(p.dev.Model, false), playbackMethod(p.dev.Model, true)), s.start)
 				err := p.dispatch(s, true)
 				if err == nil || s.delivered.Load() {
 					p.mu.Unlock()
@@ -132,7 +132,7 @@ func (p *Player) waitFirst(s *Stream, alternate bool) bool {
 				reason = err.Error()
 			}
 			p.status = "取流超时 · " + reason
-			p.log(s.t.Title, p.status, s.start)
+			p.log(envDefault(s.label, s.t.Title), p.status, s.start)
 			log.Printf("stream device=%q timeout=%q", p.dev.Name, reason)
 			p.invalidate()
 			p.mu.Unlock()

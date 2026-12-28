@@ -498,3 +498,27 @@ p {
     animation: none;
   }
 }
+.route {
+  margin: 8px 0 14px;
+  padding: 12px 16px;
+  border: 1px solid #d9e4dc;
+  border-radius: 14px;
+}
+.route summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+}
+.route .stack {
+  margin: 14px 0 0;
+  min-width: 0;
+}
+.route select {
+  width: 100%;
+  min-width: 0;
+}
+.elapsed {
+  font-size: 13px;
+  margin-bottom: 5px;
+  font-variant-numeric: tabular-nums;
+}

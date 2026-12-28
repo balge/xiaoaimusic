@@ -1,0 +1,12 @@
+# Optional. Requires a working PulseAudio / PipeWire-Pulse server on the Docker host.
+services:
+  xiaoaimusic:
+    environment:
+      PULSE_SERVER: unix:/run/xiaoaimusic-pulse
+    volumes:
+      - type: bind
+        source: ${XIAOAI_PULSE_SOCKET:-/run/user/1000/pulse/native}
+        target: /run/xiaoaimusic-pulse
+        read_only: true
+        bind:
+          create_host_path: false

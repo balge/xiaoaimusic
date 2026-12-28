@@ -10,7 +10,7 @@ import (
 )
 
 // Match the entire request so a title like “我想听歌声与微笑” stays intact.
-var genericSong = regexp.MustCompile(`^(请|麻烦)?(帮我|给我)?(随便|随机)?(我想听|想听|听|来|播放|放|播|点|选|推荐)(一?首|一?点|点儿|几首|一?些|个|段)?(好听的|好听点的|随机的)?(歌曲|歌|音乐|曲子)(听听|吧|呀|啊|呗|好吗|可以吗)?$`)
+var genericSong = regexp.MustCompile(`^(请|麻烦)?(帮我|给我)?(随便|随机)?(我想听|我要听|想听|听|来|播放|放|播|点|选|推荐)(一?首|一?点|点儿|几首|一?些|个|段)?(好听的|好听点的|随机的)?(歌曲|歌|音乐|曲子)(听听|吧|呀|啊|呗|好吗|可以吗)?$`)
 var genericShort = regexp.MustCompile(`^(请|麻烦)?(帮我|给我)?(随便|随机)?(来一首|来首|放一首|播一首|听一首|播放一首|点一首|随便听听|随便听|随机听|随机播放|随机放|随便放|我想听首歌|我想听一首|我想听听歌)(吧|呀|啊|呗)?$`)
 var otherAudio = regexp.MustCompile(`^(今天的|今日|最新|早间|晚间|一段|一个|儿童)?(新闻|天气|预报|广播|电台|播客|相声|评书|故事|有声书|小说|闹钟|时间|笑话|白噪音|英语课|电视|视频|电影)`)
 
@@ -65,7 +65,8 @@ func (a *App) choices(ctx context.Context, q string, found, queue []Track, curre
 			if ctx.Err() != nil {
 				return false
 			}
-			if strictVersion && norm(t.Title) != norm(requestedTitle) || unwantedVersion(t, requestedTitle) {
+			if (strictVersion && norm(t.Title) != norm(requestedTitle)) || unwantedVersion(t, requestedTitle) ||
+				(q != "" && norm(t.Title) != norm(requestedTitle) && !studioTrack(t)) {
 				return true
 			}
 			if required != "" && norm(t.Artist) != required {
@@ -86,6 +87,13 @@ func (a *App) choices(ctx context.Context, q string, found, queue []Track, curre
 				return true
 			}
 			return yield(choice{t, why})
+		}
+		if q == "" && len(found) > 0 {
+			for _, v := range found {
+				if studioTrack(v) && !offer(v, "随机播放") {
+					return
+				}
+			}
 		}
 		artist, title := songHint(q)
 		if q != "" && required == "" && title != "" {
@@ -193,7 +201,7 @@ func (p *Player) candidates(ctx context.Context, q string, found []Track) iter.S
 // Resolve equivalent recordings together, never letting a faster cover
 // displace a preferred singer. Stagger requests so a cache hit needs no network.
 func (p *Player) resolveGroup(ctx, playback context.Context, rows []Track) (*Stream, string, error) {
-	attempt, stop := context.WithTimeout(ctx, 2700*time.Millisecond)
+	attempt, stop := context.WithTimeout(ctx, p.a.platformTimeout())
 	defer stop()
 	if len(rows) == 1 {
 		return p.resolveFor(attempt, playback, rows[0])
@@ -211,7 +219,7 @@ func (p *Player) resolveGroup(ctx, playback context.Context, rows []Track) (*Str
 				case <-attempt.Done():
 					ch <- outcome{err: attempt.Err()}
 					return
-				case <-time.After(time.Duration(i) * 175 * time.Millisecond):
+				case <-time.After(time.Duration(i) * 40 * time.Millisecond):
 				}
 			}
 			s, src, e := p.resolveFor(attempt, playback, t)
@@ -236,10 +244,7 @@ func (p *Player) resolveGroup(ctx, playback context.Context, rows []Track) (*Str
 
 func (p *Player) selectVoice(ctx context.Context, q, label string, found []Track, start time.Time) (*Stream, string, error) {
 	artist := requestedArtist(q, found)
-	limit := 8 * time.Second
-	if artist != "" {
-		limit = 2900 * time.Millisecond
-	}
+	limit := 2*p.a.platformTimeout() + 500*time.Millisecond
 	budget, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	hint := originalArtist(q, found)
@@ -255,10 +260,12 @@ func (p *Player) selectVoice(ctx context.Context, q, label string, found []Track
 		}
 		tried[id] = true
 		group := []Track{t}
-		if c.reason == "指定曲目" && t.Platform != "local" && p.a.hasSource() {
+		if (c.reason == "指定曲目" || c.reason == "同版本" || c.reason == "相关 · 同歌手") && t.Platform != "local" && p.a.hasSource() {
+			platformSeen := map[string]bool{t.Platform: true}
 			for _, other := range found {
 				key := [2]string{other.Platform, other.ID}
-				if !tried[key] && norm(other.Title) == norm(t.Title) && norm(other.Artist) == norm(t.Artist) && other.Platform != t.Platform {
+				if !tried[key] && norm(other.Title) == norm(t.Title) && norm(other.Artist) == norm(t.Artist) && !platformSeen[other.Platform] {
+					platformSeen[other.Platform] = true
 					group = append(group, other)
 					tried[key] = true
 					if len(group) == 3 {
@@ -270,7 +277,11 @@ func (p *Player) selectVoice(ctx context.Context, q, label string, found []Track
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
-		p.log(label, c.reason+" · "+t.Platform+" · "+t.Artist+" / "+t.Title, start)
+		var sites []string
+		for _, item := range group {
+			sites = append(sites, item.Platform)
+		}
+		p.log(label, c.reason+" · "+strings.Join(sites, "+")+" · "+t.Artist+" / "+t.Title, start)
 		stream, src, err := p.resolveGroup(budget, ctx, group)
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
@@ -302,8 +313,15 @@ func (p *Player) selectVoice(ctx context.Context, q, label string, found []Track
 
 func (a *App) voiceSearch(ctx context.Context, q string) []Track {
 	if artist, title := songHint(q); artist != "" && title == "" {
-		tracks := a.search(ctx, artist)
-		rand.Shuffle(len(tracks), func(i, j int) { tracks[i], tracks[j] = tracks[j], tracks[i] })
+		var tracks []Track
+		for _, v := range a.search(ctx, artist) {
+			if norm(v.Artist) == norm(artist) && studioTrack(v) && v.ID != "@test" {
+				tracks = append(tracks, v)
+			}
+		}
+		for i, c := range ranked(q, tracks) {
+			tracks[i] = c.track
+		}
 		return tracks
 	}
 	return a.search(ctx, q)

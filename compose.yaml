@@ -1,6 +1,6 @@
 services:
   xiaoaimusic:
-    image: xiaoaimusic:0.1.4
+    image: xiaoaimusic:0.1.5
     pull_policy: never
     platform: linux/amd64
     restart: unless-stopped

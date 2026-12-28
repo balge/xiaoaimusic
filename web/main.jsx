@@ -128,6 +128,97 @@ function App() {
     </main>
   );
 }
+const timeLabel = (seconds) =>
+  Math.floor(seconds / 60) +
+  ":" +
+  String(Math.floor(seconds % 60)).padStart(2, "0");
+function OutputSettings({ speaker, run, notify }) {
+  const [kind, setKind] = useState(speaker.output);
+  const [sinks, setSinks] = useState([]);
+  const [sink, setSink] = useState(speaker.sink);
+  const [busy, setBusy] = useState(false);
+  async function refresh() {
+    setBusy(true);
+    try {
+      const result = await api("sinks");
+      setSinks(result);
+      if (!result.includes(sink)) setSink("");
+      if (!result.length) notify("没有发现宿主机音频端点");
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <details className="route">
+      <summary>
+        播放输出 ·{" "}
+        {
+          { pulse: "容器主动推送", radio: "容器连续流", legacy: "逐曲兼容" }[
+            speaker.output
+          ]
+        }
+      </summary>
+      <div className="stack">
+        <select
+          aria-label={speaker.name + "播放输出"}
+          value={kind}
+          onChange={(e) => setKind(e.target.value)}
+        >
+          <option value="pulse">容器主动推送 · 宿主机音频端点</option>
+          <option value="radio">容器连续流 · HTTP 降级</option>
+          <option value="legacy">逐曲兼容 · 音箱拉流</option>
+        </select>
+        {kind === "pulse" ? (
+          <>
+            <p>
+              先在宿主机连接目标音箱并挂载 PulseAudio
+              套接字。只选择已确认对应此音箱的蓝牙或 AirPlay 输出。
+            </p>
+            <button onClick={refresh} disabled={busy}>
+              {busy ? "检测中…" : "检测音频端点"}
+            </button>
+            <select
+              aria-label="音频端点"
+              value={sink}
+              onChange={(e) => setSink(e.target.value)}
+            >
+              <option value="">选择已连接的端点</option>
+              {sink && !sinks.includes(sink) && (
+                <option value={sink}>{sink}</option>
+              )}
+              {sinks.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </>
+        ) : (
+          <p>
+            {kind === "radio"
+              ? "音箱首次连接 HTTP 长流，容器负责解码、暂停和连续切歌。需要设置音箱取流地址。"
+              : "每首歌单独下发地址，由音箱请求播放和报告进度。"}
+          </p>
+        )}
+        <button
+          className="primary"
+          disabled={busy || (kind === "pulse" && !sink)}
+          onClick={() =>
+            run(
+              "output",
+              { device: speaker.id, value: kind, name: sink },
+              "已保存播放输出",
+            )
+          }
+        >
+          保存播放输出
+        </button>
+      </div>
+    </details>
+  );
+}
 function Home({ logout }) {
   const [s, state] = useState(),
     [tab, go] = useState(0),
@@ -199,7 +290,7 @@ function Home({ logout }) {
   const d = s?.devices.find((x) => x.id === device) || s?.devices[0],
     local = d?.id === "local",
     track = d?.queue[d.index],
-    playing = ["播放中", "已拉流", "等待拉流"].includes(d?.status);
+    playing = ["播放中", "已拉流", "等待拉流", "缓冲中"].includes(d?.status);
   useEffect(() => {
     const el = audio.current;
     if (!el) return;
@@ -287,8 +378,21 @@ function Home({ logout }) {
           </label>
           <Album playing={playing} />
           <div className="meta">
-            <small>{blocked ? "点击播放键开始试听" : d.status}</small>
+            <small>
+              {blocked
+                ? "点击播放键开始试听"
+                : d.status === "正在查找"
+                  ? "正在查找 · 等待平台响应"
+                  : d.status}
+            </small>
             <h2>{track?.Title || "准备就绪"}</h2>
+            {!local && d.output !== "legacy" && d.path && (
+              <div className="elapsed">
+                {d.output === "pulse" ? "主动推送" : "连续流"} ·{" "}
+                {timeLabel(d.elapsedMs / 1000)}
+                {track?.Duration > 0 && " / " + timeLabel(track.Duration)}
+              </div>
+            )}
             <span>
               {track?.Artist || (local ? "点击播放键试听测试音" : d.model)}
             </span>
@@ -463,6 +567,14 @@ function Home({ logout }) {
                       <option value="take">接管</option>
                     </select>
                   </div>
+                  {x.id !== "local" && (
+                    <OutputSettings
+                      key={x.id + x.output + x.sink}
+                      speaker={x}
+                      run={run}
+                      notify={notify}
+                    />
+                  )}
                   {x.model === "OH2" && (
                     <small>
                       OH2 兼容模式 · FLAC 支持未验证，自动使用 MP3，最高 320
@@ -496,10 +608,13 @@ function Home({ logout }) {
                 </div>
               ))}
               <p>
-                观察模式仅记录意图。启用接管前，请在设置中填写 NAS
-                局域网地址。使用播放器顶部的设备菜单切换输出。
+                观察模式只记录意图。HTTP
+                输出需要设置取流地址。切换输出前请停止播放，在播放器顶部选择目标设备。
               </p>
               <h3>模拟口令 · {d.name}</h3>
+              <p>
+                试试「我要听歌」「放一首好听的歌」或「放一首周杰伦的歌」。接管后可在队列中查看后续曲目。
+              </p>
               <form
                 className="bar"
                 onSubmit={form(({ query }) =>
@@ -609,8 +724,12 @@ function Home({ logout }) {
           {tab === 5 && (
             <form
               className="stack"
-              onSubmit={form(({ value, wide, quality }) =>
-                run("settings", { value, enabled: !!wide, quality }, "已保存"),
+              onSubmit={form(({ value, wide, quality, timeout }) =>
+                run(
+                  "settings",
+                  { value, enabled: !!wide, quality, timeout: Number(timeout) },
+                  "已保存",
+                ),
               )}
             >
               <label>
@@ -621,6 +740,22 @@ function Home({ logout }) {
                   placeholder="http://192.168.1.100:18765"
                 />
               </label>
+              <label>
+                平台超时（秒）
+                <input
+                  required
+                  type="number"
+                  min="1"
+                  max="120"
+                  step="1"
+                  name="timeout"
+                  defaultValue={s.timeout ?? 10}
+                />
+              </label>
+              <p>
+                默认 10 秒，可设 1–120
+                秒。每轮搜索和解析分别计时。等待时可停止或重新点歌。
+              </p>
               <label>
                 首选音质
                 <select name="quality" defaultValue={s.quality}>
@@ -634,7 +769,7 @@ function Home({ logout }) {
                 允许「播放…」口令
               </label>
               <p>
-                说「我想听歌」或「随便放一首」可随机点歌。指定歌曲找不到时，会先尝试同名歌曲或同歌手作品，再随机播放。宽松模式可能误识别其他请求。
+                说「我要听歌」或「放一首好听的歌」生成随机歌单，说「放一首某某的歌」生成歌手歌单。每次最多五首。指定歌手后不会换人。宽松模式可能误识别其他请求。
               </p>
               <button className="primary">
                 <CircleCheck />

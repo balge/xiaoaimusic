@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -136,6 +137,13 @@ func (a *App) trace(d, q, detail string, start time.Time) {
 	a.db.Exec("insert into events(at,device,query,detail,ms) values(?,?,?,?,?)", time.Now().UnixMilli(), d, q, detail, time.Since(start).Milliseconds())
 	a.db.Exec("delete from events where id <= (select max(id)-500 from events)")
 }
+func (a *App) platformTimeout() time.Duration {
+	n, e := strconv.Atoi(a.get("timeout"))
+	if e != nil || n < 1 || n > 120 {
+		n = 10
+	}
+	return time.Duration(n) * time.Second
+}
 func (a *App) state() M {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -154,7 +162,7 @@ func (a *App) state() M {
 		logs = append(logs, M{"time": t, "device": d, "query": q, "detail": s, "ms": ms})
 	}
 	rows.Close()
-	return M{"devices": ds, "logs": logs, "base": a.get("base"), "sources": a.sources(false), "qr": a.qr, "login": a.loginState, "connected": a.mi != nil, "wide": a.get("wide") == "1", "quality": envDefault(a.get("quality"), "320k")}
+	return M{"timeout": int(a.platformTimeout() / time.Second), "devices": ds, "logs": logs, "base": a.get("base"), "sources": a.sources(false), "qr": a.qr, "login": a.loginState, "connected": a.mi != nil, "wide": a.get("wide") == "1", "quality": envDefault(a.get("quality"), "320k")}
 }
 func envDefault(s, d string) string {
 	if s != "" {
@@ -164,6 +172,7 @@ func envDefault(s, d string) string {
 }
 
 type Request struct {
+	Timeout                                                         *int
 	Action, Code, Password, Device, Value, Name, ID, Query, Quality string
 	Enabled                                                         bool
 	Track                                                           Track
@@ -228,6 +237,8 @@ func (a *App) api(w http.ResponseWriter, r *http.Request, v Request) (any, error
 		return x, e
 	}
 	switch v.Action {
+	case "sinks":
+		return audioSinks(r.Context())
 	case "state":
 		return a.state(), nil
 	case "settings":
@@ -237,6 +248,12 @@ func (a *App) api(w http.ResponseWriter, r *http.Request, v Request) (any, error
 		}
 		if v.Quality != "128k" && v.Quality != "320k" && v.Quality != "flac" {
 			return nil, fail("请选择音质")
+		}
+		if v.Timeout != nil {
+			if *v.Timeout < 1 || *v.Timeout > 120 {
+				return nil, fail("平台超时须为 1 到 120 秒")
+			}
+			a.set("timeout", strconv.Itoa(*v.Timeout))
 		}
 		a.set("base", v.Value)
 		a.set("wide", map[bool]string{true: "1"}[v.Enabled])

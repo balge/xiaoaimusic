@@ -86,6 +86,7 @@ func TestRecallRank(t *testing.T) {
 }
 func TestRecallFastFail(t *testing.T) {
 	p := testPlayer(t)
+	p.a.set("timeout", "2")
 	old := client
 	t.Cleanup(func() { client = old })
 	client = &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
@@ -96,12 +97,12 @@ func TestRecallFastFail(t *testing.T) {
 		t.Fatal(e)
 	}
 	rows := []Track{{Title: "晴天", Artist: "周杰伦", Platform: "tx", ID: "a"}, {Title: "晴天", Artist: "周杰伦", Platform: "kw", ID: "b"}}
-	ctx, cancel := context.WithTimeout(p.ctx, 3400*time.Millisecond)
+	ctx, cancel := context.WithTimeout(p.ctx, 6500*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	_, _, e := p.selectVoice(ctx, "周杰伦的晴天", "test", rows, start)
 	t.Log("all sources stalled", time.Since(start))
-	if e == nil || !strings.Contains(e.Error(), "周杰伦") || time.Since(start) > 3100*time.Millisecond {
+	if e == nil || !strings.Contains(e.Error(), "周杰伦") || time.Since(start) > 2900*time.Millisecond {
 		t.Fatal(e)
 	}
 }
@@ -144,7 +145,7 @@ func TestRecallReplacement(t *testing.T) {
 	})
 	p.command(Request{Action: "mode", Value: "take"})
 	p.voice("我想听第一首")
-	waitFor(t, func() bool { return len(wait) == 5 })
+	waitFor(t, func() bool { return len(wait) == len(platforms) })
 	p.voice("我想听测试替代")
 	for range platforms {
 		select {

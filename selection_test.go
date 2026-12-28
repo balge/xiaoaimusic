@@ -55,12 +55,13 @@ func TestRandomAndObservation(t *testing.T) {
 	last := ""
 	for i := 1; i <= 8; i++ {
 		p.voice("我想听歌")
-		waitFor(t, func() bool { return len(p.view()["queue"].([]Track)) == i })
+		waitFor(t, func() bool { return p.view()["path"] != "" && len(p.view()["queue"].([]Track)) == 2 })
 		q := p.view()["queue"].([]Track)
-		if q[i-1].ID == "@test" || q[i-1].ID == last {
+		pos := p.view()["index"].(int)
+		if q[pos].ID == "@test" || q[pos].ID == last {
 			t.Fatal(q)
 		}
-		last = q[i-1].ID
+		last = q[pos].ID
 	}
 }
 func waitFor(t *testing.T, ok func() bool) {

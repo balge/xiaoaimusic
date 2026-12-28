@@ -20,7 +20,9 @@ func (p *Player) resolveTrack(ctx context.Context, t Track) (*Stream, string, er
 }
 func (p *Player) resolveFor(ctx, playback context.Context, t Track) (*Stream, string, error) {
 	if t.LegacyWY {
-		repaired, err := repairWY(ctx, t)
+		repairCtx, stop := context.WithTimeout(ctx, p.a.platformTimeout())
+		defer stop()
+		repaired, err := repairWY(repairCtx, t)
 		if err != nil {
 			return nil, "", err
 		}
@@ -52,7 +54,7 @@ func (a *App) prepareMP3(ctx context.Context, s *Stream, link, sourceFile, quali
 	var size int64 = -1
 	// Before first dispatch the shorter resolution deadline applies. Once
 	// buffered, the download belongs to playback and survives a winning race.
-	ctxBody, cancelBody := context.WithTimeout(s.ctx, 90*time.Second)
+	ctxBody, cancelBody := context.WithTimeout(s.ctx, max(90*time.Second, a.platformTimeout()+30*time.Second))
 	stop := context.AfterFunc(ctx, cancelBody)
 	handedOff := false
 	defer func() {

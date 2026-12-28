@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strings"
 	"sync/atomic"
-	"time"
 )
 
 type Track struct {
@@ -116,7 +115,8 @@ func (a *App) local() []Track {
 	return out
 }
 
-var platforms = []string{"kw", "kg", "tx", "wy", "mg"}
+// Keep legacy mg queue support, but its search endpoint returns HTML.
+var platforms = []string{"kw", "kg", "tx", "wy"}
 
 type searchPage struct {
 	tracks                       []Track
@@ -240,8 +240,7 @@ func (a *App) search(ctx context.Context, q string) []Track {
 			return tracks
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
+	timeout := a.platformTimeout()
 	seq := searchSeq.Add(1)
 	seen := map[[2]string]int{}
 	// Merge in query order so equal results do not depend on network timing.
@@ -254,6 +253,8 @@ func (a *App) search(ctx context.Context, q string) []Track {
 		return queries
 	}
 	fetch := func(services []query) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		pages := make([]chan searchPage, len(services))
 		for i, req := range services {
 			ch := make(chan searchPage, 1)
@@ -302,12 +303,16 @@ func (a *App) search(ctx context.Context, q string) []Track {
 
 var searchSeq atomic.Uint64
 
+var singerRequest = regexp.MustCompile(`^(?:请|麻烦)?(?:帮我|给我)?(?:放|播放|来|播|点|我想听|我要听|听)(?:一首|几首|一曲|首|点)?(.{2,40}的(?:歌|歌曲|音乐))$`)
 var strict = regexp.MustCompile("^(播放歌曲|我想听|来一首|请播放歌曲)\\s*(.+)$")
 
 func intent(s string, wide bool) (string, string) {
 	s = strings.Trim(strings.TrimPrefix(strings.TrimSpace(s), "小爱同学"), " ，,。？！!?～")
 	if genericSong.MatchString(norm(s)) || genericShort.MatchString(norm(s)) {
 		return "random", ""
+	}
+	if m := singerRequest.FindStringSubmatch(norm(s)); m != nil {
+		return "song", m[1]
 	}
 	if cmd := map[string]string{"继续播放": "play", "继续": "play", "暂停": "pause", "暂停播放": "pause", "停止": "stop", "停止播放": "stop", "下一首": "next", "上一首": "prev", "大声一点": "louder", "小声一点": "quieter"}[s]; cmd != "" {
 		return cmd, ""

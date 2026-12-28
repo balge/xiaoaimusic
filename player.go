@@ -19,6 +19,9 @@ type Player struct {
 	serial                      uint64
 	mode, status, warning, path string
 	pendingLabel                string
+	output, sink                string
+	session                     *outputSession
+	elapsed                     int64
 	queue                       []Track
 	pos, volume                 int
 }
@@ -29,9 +32,16 @@ func (a *App) add(d Device) {
 	}
 	ctx, close := context.WithCancel(context.Background())
 	p := &Player{a: a, dev: d, ctx: ctx, close: close, status: "空闲", volume: 40, pos: -1, mode: envDefault(a.get("mode"+d.ID), "off")}
+	p.output = envDefault(a.get("output:"+d.ID), "legacy")
+	if d.Model == "OH2" && a.get("output:"+d.ID) == "" {
+		p.output = "radio"
+	}
+	p.sink = a.get("sink:" + d.ID)
 	var saved savedQueue
 	if json.Unmarshal([]byte(a.get("queue:"+d.ID)), &saved) == nil && saved.Pos >= -1 && saved.Pos < len(saved.Tracks) {
-		p.queue = saved.Tracks
+		for i, t := range saved.Tracks {
+			p.enqueue(t, i == saved.Pos)
+		}
 		if saved.Version == 0 {
 			for i, t := range p.queue {
 				if t.Platform == "wy" {
@@ -39,7 +49,6 @@ func (a *App) add(d Device) {
 				}
 			}
 		}
-		p.pos = saved.Pos
 	}
 	a.players[d.ID] = p
 	if d.ID != "local" {
@@ -67,7 +76,7 @@ func (p *Player) persist() {
 func (p *Player) view() M {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return M{"id": p.dev.ID, "name": p.dev.Name, "model": p.dev.Model, "mode": p.mode, "status": p.status, "warning": p.warning, "queue": append([]Track{}, p.queue...), "index": p.pos, "volume": p.volume, "path": p.path}
+	return M{"output": envDefault(p.output, "legacy"), "sink": p.sink, "elapsedMs": p.elapsed, "id": p.dev.ID, "name": p.dev.Name, "model": p.dev.Model, "mode": p.mode, "status": p.status, "warning": p.warning, "queue": append([]Track{}, p.queue...), "index": p.pos, "volume": p.volume, "path": p.path}
 }
 func (p *Player) log(q, msg string, start time.Time) { p.a.trace(p.dev.Name, q, msg, start) }
 func (p *Player) voice(q string) {
@@ -91,11 +100,9 @@ func (p *Player) voice(q string) {
 		}
 		go func() {
 			var tracks []Track
-			if term != "" {
-				tracks = p.a.voiceSearch(p.ctx, term)
-			}
+			tracks = p.voicePool(p.ctx, term)
 			if len(tracks) > 1 {
-				p.traceCandidates(term, tracks, start)
+				p.traceCandidates(q, term, tracks, start)
 			}
 			detail := "观察 · 没有候选歌曲"
 			for c := range p.candidates(p.ctx, term, tracks) {
@@ -110,7 +117,7 @@ func (p *Player) voice(q string) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.mode == "take" {
-			p.begin(Track{}, term, true)
+			p.beginRequest(Track{}, term, true, q)
 		}
 		return
 	}
@@ -123,11 +130,19 @@ func (p *Player) voice(q string) {
 	}
 }
 func (p *Player) invalidate() {
+	if p.session != nil {
+		p.session.close()
+		p.session = nil
+	}
+	p.resetTrack()
+	p.path = ""
+}
+func (p *Player) resetTrack() {
+	p.elapsed = 0
 	p.serial++
 	if p.cancel != nil {
 		p.cancel()
 	}
-	p.path = ""
 }
 func (p *Player) command(v Request) error {
 	if v.Action == "voice" {
@@ -136,11 +151,14 @@ func (p *Player) command(v Request) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if v.Action == "output" {
+		return p.setOutput(v)
+	}
 	if v.Action == "mode" {
 		if v.Value != "off" && v.Value != "observe" && v.Value != "take" {
 			return fail("模式错误")
 		}
-		if v.Value == "take" && p.mi != nil && p.a.get("base") == "" {
+		if v.Value == "take" && p.mi != nil && p.output != "pulse" && p.a.get("base") == "" {
 			return fail("请先设置 NAS 局域网地址")
 		}
 		if p.mode != v.Value {
@@ -179,18 +197,20 @@ func (p *Player) command(v Request) error {
 			return fail("曲目信息不完整")
 		}
 		if v.Action == "add" {
-			p.queue = append(p.queue, v.Track)
+			p.enqueue(v.Track, false)
 			return nil
 		}
-		p.queue = append(p.queue, v.Track)
-		p.pos = len(p.queue) - 1
+		p.enqueue(v.Track, true)
 		p.begin(v.Track, "", false)
 		return nil
 	case "next", "prev", "ended", "select":
 		if v.Action == "ended" && (v.Value != p.path || p.path == "") {
 			return nil
 		}
-		next := p.pos + 1
+		next := p.successor()
+		if v.Action == "ended" && p.pos >= 0 && p.pos < len(p.queue) && p.queue[p.pos].ID == "@test" {
+			next = len(p.queue)
+		}
 		if v.Action == "prev" {
 			next = p.pos - 1
 		}
@@ -209,6 +229,9 @@ func (p *Player) command(v Request) error {
 			}
 			return fail("没有更多歌曲")
 		}
+		if v.Action == "ended" {
+			p.log("播放队列", "自动续播 · "+p.queue[next].Title, now)
+		}
 		p.pos = next
 		p.begin(p.queue[next], "", false)
 		return nil
@@ -219,6 +242,15 @@ func (p *Player) command(v Request) error {
 				return nil
 			}
 			return fail("没有正在播放的歌曲")
+		}
+		if p.managed() {
+			if v.Action == "stop" {
+				p.invalidate()
+			} else if p.session != nil {
+				p.session.paused = v.Action == "pause"
+			}
+			p.status = map[string]string{"pause": "已暂停", "play": "播放中", "stop": "已停止"}[v.Action]
+			break
 		}
 		if v.Action == "stop" {
 			p.invalidate()
@@ -237,6 +269,10 @@ func (p *Player) command(v Request) error {
 			n = p.volume - 5
 		}
 		n = min(100, max(0, n))
+		if p.managed() {
+			p.volume = n
+			break
+		}
 		if _, e := p.send("volume", strconv.Itoa(n)); e != nil {
 			return e
 		}
@@ -256,9 +292,18 @@ func (p *Player) command(v Request) error {
 	return nil
 }
 func (p *Player) begin(t Track, q string, voice bool) {
+	p.beginRequest(t, q, voice, "")
+}
+func (p *Player) beginRequest(t Track, q string, voice bool, request string) {
 	previous := p.pendingLabel
 	replacing := p.status == "正在查找"
-	p.invalidate()
+	if p.session != nil {
+		p.resetTrack()
+		p.session.song = nil
+		p.session.paused = false
+	} else {
+		p.invalidate()
+	}
 	if replacing {
 		p.log(previous, "已取消上次查找 · 收到新的播放请求", time.Now())
 	}
@@ -271,12 +316,22 @@ func (p *Player) begin(t Track, q string, voice bool) {
 	if voice && q == "" {
 		label = "随机点歌"
 	}
+	label = envDefault(request, label)
 	p.pendingLabel = label
+	wait := time.AfterFunc(2*time.Second, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.serial == gen && p.status == "正在查找" {
+			p.log(label, "等待平台响应中", start)
+		}
+	})
 	go func() {
+		defer wait.Stop()
 		problem := func(msg string) {
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			if gen == p.serial {
+				p.invalidate()
 				p.status = msg
 				p.log(label, msg, start)
 			}
@@ -292,13 +347,15 @@ func (p *Player) begin(t Track, q string, voice bool) {
 				p.mu.Unlock()
 				return
 			}
-			_, e := p.send("pause", "voice_interrupt")
-			if q == "" {
-				results <- nil
-			} else {
-				go func() { results <- p.a.voiceSearch(ctx, q) }()
+			var e, e2 error
+			interrupt := p.output != "pulse" && p.session == nil
+			if interrupt {
+				_, e = p.send("pause", "voice_interrupt")
 			}
-			_, e2 := p.send("stop", "voice_interrupt")
+			go func() { results <- p.voicePool(ctx, q) }()
+			if interrupt {
+				_, e2 = p.send("stop", "voice_interrupt")
+			}
 			p.mu.Unlock()
 			if e != nil && e2 != nil {
 				problem("无法打断原生播放")
@@ -309,7 +366,7 @@ func (p *Player) begin(t Track, q string, voice bool) {
 				return
 			}
 			if len(found) > 1 {
-				p.traceCandidates(q, found, start)
+				p.traceCandidates(label, q, found, start)
 			}
 			stream, source, err = p.selectVoice(ctx, q, label, found, start)
 		} else {
@@ -321,25 +378,34 @@ func (p *Player) begin(t Track, q string, voice bool) {
 			return
 		}
 		t = stream.t
+		stream.label = label
 		stream.p = p
 		stream.gen = gen
 		stream.start = start
 		stream.exp = time.Now().Add(2 * time.Hour)
 		stream.first = make(chan struct{})
-		path := "/stream/" + id() + stream.suffix()
-		p.a.streamMu.Lock()
-		for k, s := range p.a.streams {
-			if time.Now().After(s.exp) || (s.ctx.Err() != nil && s.completeUntil.Load() <= time.Now().UnixMilli()) {
-				delete(p.a.streams, k)
-			}
-		}
-		p.a.streams[path] = stream
-		p.a.streamMu.Unlock()
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if gen != p.serial || ctx.Err() != nil {
 			return
 		}
+		if p.managed() {
+			if err := p.startOutput(stream, source); err != nil {
+				p.invalidate()
+				p.status = err.Error()
+				p.log(label, p.status, start)
+				return
+			}
+			if voice && t.ID != "@test" {
+				p.enqueueVoice(t, q, label, found, start)
+			}
+			if !voice && p.pos >= 0 && p.queue[p.pos].LegacyWY && t.Platform == "wy" {
+				p.queue[p.pos] = t
+				p.persist()
+			}
+			return
+		}
+		path := p.a.register(stream)
 		p.path = path
 		alternate := false
 		e := p.dispatch(stream, false)
@@ -358,22 +424,7 @@ func (p *Player) begin(t Track, q string, voice bool) {
 			p.persist()
 		}
 		if voice {
-			p.queue = append(p.queue, t)
-			p.pos = len(p.queue) - 1
-			if artist, title := songHint(q); artist != "" && title == "" && norm(t.Artist) == norm(artist) {
-				seen := map[string]bool{norm(t.Title): true}
-				for _, other := range found {
-					if other.ID == "@test" || norm(other.Artist) != norm(artist) || seen[norm(other.Title)] {
-						continue
-					}
-					seen[norm(other.Title)] = true
-					p.queue = append(p.queue, other)
-					if len(seen) >= 5 {
-						break
-					}
-				}
-			}
-			p.persist()
+			p.enqueueVoice(t, q, label, found, start)
 		}
 		p.status = "等待拉流"
 		detail := "已下发 · " + source
@@ -430,7 +481,7 @@ func (p *Player) watch(s *Stream) {
 		case "1":
 			if p.status != "等待拉流" {
 				if !seen {
-					p.log(s.t.Title, "设备报告播放", s.start)
+					p.log(envDefault(s.label, s.t.Title), "设备报告播放", s.start)
 				}
 				seen = true
 				p.status = "播放中"
@@ -480,5 +531,5 @@ func (p *Player) finishProbe(s *Stream) {
 	if e != nil {
 		p.status = "测试音停止指令失败"
 	}
-	p.log(s.t.Title, p.status, s.start)
+	p.log(envDefault(s.label, s.t.Title), p.status, s.start)
 }

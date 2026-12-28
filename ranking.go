@@ -66,7 +66,7 @@ func hasRecording(rows []Track, artist, title string) bool {
 	return false
 }
 
-var versionSuffix = regexp.MustCompile(`(?i)(live|现场|演唱会|伴奏|ktv|卡拉ok|纯音乐|翻唱|cover|dj|remix|加速|片段|铃声|钢琴版|吉他版|原唱[:： ])`)
+var versionSuffix = regexp.MustCompile(`(?i)(live|现场|演唱会|伴奏|ktv|卡拉ok|纯音乐|翻唱|cover|dj|remix|加速|片段|铃声|钢琴版|吉他版|原唱[:： ]|串烧|环绕|混音|演唱會|组曲|合辑|伴唱|舞曲版|加快版|抖音版|慢速版|变速版|翻弹|medley)`)
 
 func unwantedVersion(t Track, title string) bool {
 	name, base := norm(t.Title), norm(title)
@@ -77,6 +77,10 @@ func unwantedVersion(t Track, title string) bool {
 		return true
 	}
 	return strings.Contains(name, base) && versionSuffix.MatchString(strings.Replace(name, base, "", 1))
+}
+
+func studioTrack(t Track) bool {
+	return !versionSuffix.MatchString(t.Title) && !strings.ContainsAny(t.Title, "+＋") && (t.Duration == 0 || t.Duration >= 60 || t.Platform == "local")
 }
 
 type candidate struct {
@@ -99,6 +103,8 @@ func ranked(q string, tracks []Track) []candidate {
 	}
 	priority := map[string]int{"local": 6, "wy": 5, "tx": 4, "kg": 3, "kw": 2, "mg": 1}
 	artist := norm(requestedArtist(q, tracks))
+	singer, song := songHint(q)
+	artistOnly := singer != "" && song == ""
 	hint := norm(originalArtist(q, tracks))
 	title := q
 	if artist != "" {
@@ -107,8 +113,16 @@ func ranked(q string, tracks []Track) []candidate {
 	out := make([]candidate, 0, len(tracks))
 	for _, t := range tracks {
 		base := score(t, q)
-		pts := base
 		var reasons []string
+		if artistOnly {
+			base = 100
+			reasons = append(reasons, "歌手作品")
+			if !studioTrack(t) {
+				base -= 150
+				reasons = append(reasons, "非录音室单曲")
+			}
+		}
+		pts := base
 		if artist != "" && norm(t.Artist) != artist {
 			pts -= 300
 			reasons = append(reasons, "歌手不符")
@@ -156,7 +170,7 @@ func ranked(q string, tracks []Track) []candidate {
 	})
 	return out
 }
-func (p *Player) traceCandidates(q string, tracks []Track, start time.Time) {
+func (p *Player) traceCandidates(label, q string, tracks []Track, start time.Time) {
 	if q == "" || len(tracks) == 0 {
 		return
 	}
@@ -165,7 +179,7 @@ func (p *Player) traceCandidates(q string, tracks []Track, start time.Time) {
 	for _, c := range rows[:min(len(rows), 3)] {
 		parts = append(parts, fmt.Sprintf("%s %s / %s %d分（%s）", c.track.Platform, c.track.Artist, c.track.Title, c.points, envDefault(c.reason, "文本匹配")))
 	}
-	p.log(q, "候选 · "+strings.Join(parts, "；"), start)
+	p.log(label, "候选 · "+strings.Join(parts, "；"), start)
 }
 
 // Versions through 0.1.2 sometimes stored the copyright holder's ID.
@@ -174,8 +188,7 @@ func repairWY(ctx context.Context, t Track) (Track, error) {
 	if !t.LegacyWY {
 		return t, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
-	defer cancel()
+
 	for _, r := range online(ctx, "wy", strings.TrimSpace(t.Artist+" "+t.Title)) {
 		if norm(r.Artist) != norm(t.Artist) || norm(r.Title) != norm(t.Title) {
 			continue

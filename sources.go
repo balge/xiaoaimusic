@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -106,7 +107,7 @@ var client = &http.Client{Timeout: 4 * time.Minute, CheckRedirect: func(r *http.
 		return fail("重定向被拒绝")
 	}
 	return nil
-}, Transport: &http.Transport{ResponseHeaderTimeout: 8 * time.Second, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+}, Transport: &http.Transport{ResponseHeaderTimeout: 120 * time.Second, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, _ := net.SplitHostPort(addr)
 	ips, e := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if e != nil {
@@ -118,7 +119,7 @@ var client = &http.Client{Timeout: 4 * time.Minute, CheckRedirect: func(r *http.
 		}
 	}
 	for _, ip := range ips {
-		c, e := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), port))
+		c, e := (&net.Dialer{Timeout: 120 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), port))
 		if e == nil {
 			return c, nil
 		}
@@ -139,6 +140,9 @@ func external(ctx context.Context, s, method string, h map[string]string, body i
 		case "user-agent", "accept", "content-type", "referer", "range", "origin":
 			req.Header.Set(k, v)
 		}
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "XiaoaiMusic/0.1.5 (Linux; audio client)")
 	}
 	return client.Do(req)
 }
@@ -178,6 +182,9 @@ func lxRequest(ctx context.Context, args []any) any {
 	var val any
 	if json.Unmarshal(b, &val) != nil {
 		val = string(b)
+	}
+	if res.StatusCode >= 400 {
+		log.Printf("source_http status=%d", res.StatusCode)
 	}
 	return M{"body": val, "statusCode": res.StatusCode, "statusMessage": res.Status, "headers": M{"content-type": res.Header.Get("Content-Type")}}
 }
@@ -248,7 +255,7 @@ func launchJS(parent context.Context, script string, song M, jobs chan ticket) (
 	defer cancel()
 	timeout := 30 * time.Second
 	if song != nil {
-		timeout = 13 * time.Second
+		timeout = 125 * time.Second
 	}
 	timer := time.AfterFunc(timeout, cancel)
 	defer timer.Stop()
@@ -274,6 +281,7 @@ func launchJS(parent context.Context, script string, song M, jobs chan ticket) (
 	scanner := bufio.NewScanner(output)
 	scanner.Buffer(make([]byte, 8192), 2<<20)
 	var reply chan string
+	var lastHTTP int
 	sent := false
 	for count := 0; count < 30 && scanner.Scan(); count++ {
 		var m struct {
@@ -296,7 +304,7 @@ func launchJS(parent context.Context, script string, song M, jobs chan ticket) (
 					return "", ctx.Err()
 				}
 				song = t.song
-				timer.Reset(13 * time.Second)
+				timer.Reset(125 * time.Second)
 				stop := context.AfterFunc(t.ctx, cancel)
 				defer stop()
 				defer close(t.reply)
@@ -316,9 +324,18 @@ func launchJS(parent context.Context, script string, song M, jobs chan ticket) (
 			var response any
 			if sent && song != nil {
 				response = lxRequest(ctx, m.Request)
+				if res, ok := response.(M); ok {
+					lastHTTP, _ = res["statusCode"].(int)
+				}
 			}
 			writer.Encode(M{"response": []any{m.Request[0], response == nil, response}})
 		}
+	}
+	if lastHTTP >= 400 {
+		if reply != nil {
+			reply <- fmt.Sprintf("HTTP %d", lastHTTP)
+		}
+		return "", fmt.Errorf("脚本 HTTP %d", lastHTTP)
 	}
 	return "", fail("脚本加载或解析失败")
 }
@@ -332,9 +349,14 @@ func (s Source) parse(ctx context.Context, t Track, quality string) (string, err
 		if w != nil {
 			r := make(chan string, 1)
 			select {
+			case <-time.After(100 * time.Millisecond):
+				return runJS(ctx, s.body, song)
 			case w.jobs <- ticket{ctx, song, r}:
 				select {
 				case v := <-r:
+					if strings.HasPrefix(v, "HTTP ") {
+						return "", fail("脚本 " + v)
+					}
 					if v != "" {
 						return v, nil
 					}
@@ -355,8 +377,11 @@ func (s Source) parse(ctx context.Context, t Track, quality string) (string, err
 	}
 	defer res.Body.Close()
 	b, e := limited(res.Body, 65536)
-	if e != nil || res.StatusCode != 200 {
-		return "", fail("来源失败")
+	if res.StatusCode != 200 {
+		return "", fmt.Errorf("来源 HTTP %d", res.StatusCode)
+	}
+	if e != nil {
+		return "", fail("来源响应读取失败")
 	}
 	out := string(bytes.TrimSpace(b))
 	var obj M

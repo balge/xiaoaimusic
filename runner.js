@@ -198,5 +198,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   else if (job.song) {
     deadline = Date.now() + 12500;
     run("resolveSong(" + JSON.stringify(job.song) + ")");
-  } else run("trigger(..." + JSON.stringify(job.response) + ")");
+  } else {
+    deadline = Date.now() + 12500;
+    run("trigger(..." + JSON.stringify(job.response) + ")");
+  }
 }
