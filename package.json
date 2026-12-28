@@ -1,0 +1,20 @@
+{
+  "name": "xiaoaimusic",
+  "version": "0.1.4",
+  "description": "面向家庭 NAS 的小爱音箱点歌服务，目标设备为绿联 DXP2800。小爱负责语音识别，NAS 负责匹配歌曲、管理播放队列，并向音箱提供局域网音频地址。",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "test": "go test ./...",
+    "start": "go run .",
+    "build": "npm --prefix web run build"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "UNLICENSED",
+  "type": "module",
+  "dependencies": {
+    "quickjs-emscripten": "^0.32.0"
+  }
+}

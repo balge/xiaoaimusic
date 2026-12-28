@@ -1,0 +1,10 @@
+**
+!runner.js
+!node_modules
+!node_modules/**
+!.work/
+.work/*
+!.work/xiaoaimusic
+!package.json
+!assets/
+!assets/test.mp3
