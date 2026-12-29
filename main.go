@@ -52,6 +52,7 @@ type App struct {
 	setup      string
 	attempts   []time.Time
 	players    map[string]*Player
+	cooldown   sync.Map
 	streamMu   sync.RWMutex
 	streams    map[string]*Stream
 	mi         *Mi

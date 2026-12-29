@@ -22,6 +22,9 @@ import (
 )
 
 type Stream struct {
+	offset                        int64
+	variants                      []Track
+	retried                       bool
 	label                         string
 	radio                         *outputSession
 	growing                       *growingMP3
@@ -75,10 +78,10 @@ func (a *App) resolveModel(ctx, playback context.Context, t Track, mp3 bool) (*S
 		pref = "320k"
 	}
 	qualities := qualityOrder(pref)
-	if mp3 {
+	if mp3 && !retrying(ctx) {
 		for _, q := range qualities {
 			path := cacheName(a.dir, t, "oh2-"+q)
-			if stat, e := os.Stat(path); e == nil && stat.Size() > 0 {
+			if usableCache(t, path) {
 				s.cache = path
 				s.file = path
 				os.Chtimes(path, time.Now(), time.Now())
@@ -86,7 +89,7 @@ func (a *App) resolveModel(ctx, playback context.Context, t Track, mp3 bool) (*S
 			}
 		}
 	}
-	if file, quality := a.findCache(t, pref); file != "" {
+	if file, quality := a.findCache(t, pref); file != "" && !retrying(ctx) {
 		if mp3 {
 			if prepared, e := a.prepareMP3(ctx, s, "", file, quality); e == nil {
 				s.file = prepared
@@ -127,6 +130,15 @@ func cacheName(dir string, t Track, quality string) string {
 }
 func (a *App) raceSources(ctx context.Context, s *Stream, t Track, quality string) (string, error) {
 	sources := a.sources(true)
+	if skip, ok := ctx.Value(retryKey{}).(failedChannel); ok && skip.platform == t.Platform && skip.id != "" {
+		allowed := sources[:0]
+		for _, src := range sources {
+			if src.ID != skip.id {
+				allowed = append(allowed, src)
+			}
+		}
+		sources = allowed
+	}
 	if len(sources) == 0 {
 		return "", fail("请先添加授权音源")
 	}
@@ -144,25 +156,37 @@ func (a *App) raceSources(ctx context.Context, s *Stream, t Track, quality strin
 	for i, source := range sources {
 		workers.Go(func() {
 			started := time.Now()
-			if i >= 3 || source.Bad > source.OK {
+			if i >= 3 || len(sources) > 1 && (source.Bad > source.OK || a.cooling(source.ID, t.Platform)) {
 				select {
 				case <-time.After(150 * time.Millisecond):
 				case <-job.Done():
 					return
 				}
 			}
-			name := source.Name
-			if strings.ContainsAny(name, "/?=&") {
-				name = "来源-" + source.ID[:min(6, len(source.ID))]
-			}
+			name := source.logName()
 			log.Printf("resolve begin platform=%s source=%q quality=%s", t.Platform, name, quality)
-			link, e := source.parse(job, t, quality)
+			var link string
+			var e error
+			ready, _ := job.Value(readyKey{}).(*readyLink)
+			warmed := mp3 && ready.matches(t) && ready.source == source.ID && ready.quality == quality
+			if warmed {
+				link = ready.url
+			} else {
+				link, e = source.parse(job, t, quality)
+			}
 			r := result{link: link, name: name, id: source.ID}
 			if e == nil && mp3 {
 				// Each source owns its own temporary file. Only a complete startup
 				// buffer (or a completed small file) can win this race.
 				trial := &Stream{t: t, ctx: playback, mp3: true}
 				trial.file, e = a.prepareMP3(job, trial, link, "", quality)
+				if warmed && e != nil && job.Err() == nil {
+					link, e = source.parse(job, t, quality)
+					r.link = link
+					if e == nil {
+						trial.file, e = a.prepareMP3(job, trial, link, "", quality)
+					}
+				}
 				r.prepared = trial
 			} else if e == nil {
 				probe, err := external(job, link, "GET", map[string]string{"Range": "bytes=0-1023"}, nil)
@@ -184,6 +208,9 @@ func (a *App) raceSources(ctx context.Context, s *Stream, t Track, quality strin
 				}
 				if e != nil {
 					status = safeSourceError(e)
+					if strings.Contains(status, "HTTP 403") || strings.Contains(status, "HTTP 404") {
+						a.penalize(source.ID, t.Platform)
+					}
 					a.db.Exec("update sources set bad=bad+1 where id=?", source.ID)
 					r.link = ""
 					r.reason = name + " · " + status
@@ -259,13 +286,13 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s != nil && s.ctx.Err() == nil {
-		if s.radio != nil && time.Now().Before(s.exp) && (r.Method == "GET" || r.Method == "HEAD") {
-			s.radio.serve(tw, r)
-			return
-		}
 		s.gotRequest.Store(true)
 		if r.Method == "GET" {
 			s.gotGET.Store(true)
+		}
+		if s.radio != nil && time.Now().Before(s.exp) && (r.Method == "GET" || r.Method == "HEAD") {
+			s.radio.serve(tw, r)
+			return
 		}
 	}
 
@@ -381,7 +408,7 @@ func (a *App) stream(w http.ResponseWriter, r *http.Request) {
 			dst = io.MultiWriter(tw, f)
 			n, err := io.Copy(dst, res.Body)
 			f.Close()
-			if err == nil && n == res.ContentLength {
+			if err == nil && n == res.ContentLength && completeAudio(ctx, s.t, f.Name()) {
 				os.Rename(f.Name(), s.cache)
 				trimCache(filepath.Dir(s.cache))
 			}
@@ -424,7 +451,11 @@ func (w *audioWriter) Write(b []byte) (int, error) {
 				p.a.db.Exec("insert into pulls(id,n) values(?,1) on conflict(id) do update set n=n+1", s.sourceID)
 			}
 			log.Printf("stream device=%q model=%q method=GET status=%d first_bytes=%d first_byte_ms=%d", p.dev.Name, p.dev.Model, w.status, n, s.firstAt.Sub(s.start).Milliseconds())
-			p.log(envDefault(s.label, s.t.Title), "已发送首包", s.start)
+			detail := "已发送首包"
+			if s.radio != nil {
+				detail = "连续流已连接并发送首包（可能含静音）"
+			}
+			p.log(envDefault(s.label, s.t.Title), detail, s.start)
 		})
 	}
 	return n, e
@@ -500,7 +531,7 @@ func qualityOrder(pref string) []string {
 func (a *App) findCache(t Track, pref string) (string, string) {
 	for _, quality := range qualityOrder(pref) {
 		path := cacheName(a.dir, t, quality)
-		if fi, e := os.Stat(path); e == nil && fi.Size() > 0 {
+		if usableCache(t, path) {
 			return path, quality
 		}
 	}
@@ -509,7 +540,7 @@ func (a *App) findCache(t Track, pref string) (string, string) {
 
 func (a *App) hasMP3Cache(t Track, pref string) bool {
 	for _, q := range qualityOrder(pref) {
-		if stat, e := os.Stat(cacheName(a.dir, t, "oh2-"+q)); e == nil && stat.Size() > 0 {
+		if usableCache(t, cacheName(a.dir, t, "oh2-"+q)) {
 			return true
 		}
 	}

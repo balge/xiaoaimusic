@@ -16,6 +16,7 @@ import (
 const startupBytes = 128 << 10
 
 type growingMP3 struct {
+	track         Track
 	mu            sync.Mutex
 	part, dst     string
 	size, written int64
@@ -51,7 +52,7 @@ func (g *growingMP3) download(ctx context.Context, body io.Closer, file *os.File
 			written += int64(n)
 			g.notify(n, false, false)
 		}
-		if err == io.EOF && written == g.size && ctx.Err() == nil && file.Close() == nil && os.Rename(g.part, g.dst) == nil {
+		if err == io.EOF && written == g.size && ctx.Err() == nil && file.Close() == nil && completeAudio(ctx, g.track, g.part) && ctx.Err() == nil && os.Rename(g.part, g.dst) == nil {
 			g.notify(0, true, false)
 			trimCache(filepath.Dir(g.dst))
 			return

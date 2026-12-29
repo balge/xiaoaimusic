@@ -31,6 +31,12 @@ func (p *Player) resolveFor(ctx, playback context.Context, t Track) (*Stream, st
 	if p.dev.Model != "OH2" || p.mi == nil {
 		return p.a.resolveModel(ctx, playback, t, false)
 	}
+	p.mu.Lock()
+	if p.ready.matches(t) && !retrying(ctx) {
+		ctx = context.WithValue(ctx, readyKey{}, p.ready)
+		p.ready = nil
+	}
+	p.mu.Unlock()
 	return p.a.resolveModel(ctx, playback, t, true)
 }
 
@@ -46,7 +52,7 @@ func (a *App) prepareMP3(ctx context.Context, s *Stream, link, sourceFile, quali
 		key = fmt.Sprintf("local-%d-%d", st.Size(), st.ModTime().UnixNano())
 	}
 	dst := cacheName(a.dir, s.t, "oh2-"+key)
-	if st, e := os.Stat(dst); e == nil && st.Size() > 0 {
+	if !retrying(ctx) && usableCache(s.t, dst) {
 		os.Chtimes(dst, time.Now(), time.Now())
 		return dst, nil
 	}
@@ -89,6 +95,9 @@ func (a *App) prepareMP3(ctx context.Context, s *Stream, link, sourceFile, quali
 		}
 	}
 
+	if !plausibleSize(s.t, size) {
+		return "", fail("音频长度与曲目时长不符")
+	}
 	if size > maxAudio {
 		return "", fail("音频超过预缓存上限")
 	}
@@ -112,7 +121,7 @@ func (a *App) prepareMP3(ctx context.Context, s *Stream, link, sourceFile, quali
 		if _, err := io.CopyN(file, reader, startupBytes); err != nil || ctx.Err() != nil || !stop() {
 			return "", fail("MP3 起播缓冲失败")
 		}
-		g := &growingMP3{part: file.Name(), dst: dst, size: size, written: startupBytes, changed: make(chan struct{}), cancel: cancelBody}
+		g := &growingMP3{track: s.t, part: file.Name(), dst: dst, size: size, written: startupBytes, changed: make(chan struct{}), cancel: cancelBody}
 		s.growing = g
 		handedOff = true
 		go g.download(ctxBody, in, file, reader)
@@ -144,6 +153,9 @@ func (a *App) prepareMP3(ctx context.Context, s *Stream, link, sourceFile, quali
 	stat, e := file.Stat()
 	if e != nil || stat.Size() < 512 || stat.Size() >= maxAudio || ctx.Err() != nil || file.Close() != nil {
 		return "", fail("无法完成 MP3 预缓存")
+	}
+	if !completeAudio(ctx, s.t, file.Name()) {
+		return "", fail("音频时长不足或无法校验")
 	}
 	if e = os.Rename(file.Name(), dst); e != nil {
 		return "", fail("缓存写入失败")

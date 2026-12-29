@@ -15,8 +15,10 @@ type voiceStartup struct {
 	start, deadline time.Time
 	label           string
 	paused          bool
+	reused          bool
 	legacy          *Stream
-	commit          func()
+	selected        Track
+	commit          func(Track)
 	reason          string
 }
 
@@ -27,7 +29,7 @@ func (p *Player) starting() bool {
 func (p *Player) armStartup(start time.Time, label string) *voiceStartup {
 	deadline := start.Add(p.a.platformTimeout())
 	ctx, cancel := context.WithDeadline(p.ctx, deadline)
-	v := &voiceStartup{ctx: ctx, cancel: cancel, start: start, deadline: deadline, label: label}
+	v := &voiceStartup{ctx: ctx, cancel: cancel, start: start, deadline: deadline, label: label, reused: p.session != nil}
 	p.startup = v
 	context.AfterFunc(ctx, func() {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -49,7 +51,7 @@ func (p *Player) started(at time.Time) bool {
 		}
 		p.cancelStartup()
 		if v.commit != nil {
-			v.commit()
+			v.commit(v.selected)
 		}
 	}
 	return true
@@ -96,6 +98,16 @@ func (p *Player) expireStartup(v *voiceStartup) {
 			reason = v.legacy.missing()
 		}
 	}
+	missing := v.legacy
+	if p.session != nil && p.session.transport != nil && !p.session.listener.Load() {
+		missing = p.session.transport
+	}
+	count := 0
+	if missing != nil && !missing.delivered.Load() {
+		p.misses++
+		count = p.misses
+		reason = missing.missing()
+	}
 	p.invalidate()
 	gen := p.serial
 	ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
@@ -108,6 +120,9 @@ func (p *Player) expireStartup(v *voiceStartup) {
 	// Never blindly send play: the device could already be playing, have
 	// stopped, or still point at our cancelled HTTP stream.
 	info, err := p.sendContext(ctx, "status", "")
+	if count > 0 {
+		p.logMissing(v.label, v.start, count, info, err)
+	}
 	result := "音箱回退失败 · 未确认原生暂停状态"
 	switch {
 	case err != nil:

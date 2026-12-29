@@ -107,6 +107,7 @@ func (p *Player) waitFirst(s *Stream, alternate bool) bool {
 			if p.serial != s.gen || s.ctx.Err() != nil {
 				return false
 			}
+			p.misses = 0
 			if !p.started(s.firstAt) {
 				return false
 			}
@@ -157,6 +158,7 @@ func (p *Player) waitFirst(s *Stream, alternate bool) bool {
 				p.mu.Unlock()
 				continue
 			}
+			p.diagnoseMissing(s)
 			p.failed(envDefault(s.label, s.t.Title), "取流超时 · "+reason, s.start)
 			log.Printf("stream device=%q timeout=%q", p.dev.Name, reason)
 			p.mu.Unlock()

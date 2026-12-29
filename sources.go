@@ -142,9 +142,40 @@ func external(ctx context.Context, s, method string, h map[string]string, body i
 		}
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", "XiaoaiMusic/0.1.6 (Linux; audio client)")
+		req.Header.Set("User-Agent", "XiaoaiMusic/0.1.7 (Linux; audio client)")
 	}
 	return client.Do(req)
+}
+
+// Briefly stagger only this failing platform/source pair. Never blacklist it.
+func (a *App) penalize(id, platform string) {
+	a.cooldown.Store(failedChannel{platform, id}, time.Now().Add(2*time.Minute))
+}
+func (a *App) cooling(id, platform string) bool {
+	key := failedChannel{platform, id}
+	until, ok := a.cooldown.Load(key)
+	if !ok {
+		return false
+	}
+	if time.Now().Before(until.(time.Time)) {
+		return true
+	}
+	a.cooldown.CompareAndDelete(key, until)
+	return false
+}
+
+type sourceLogKey struct{}
+type sourceLog struct{ name, platform, quality string }
+
+func (s Source) logName() string {
+	if strings.ContainsAny(s.Name, "/?=&") {
+		return "来源-" + s.ID[:min(6, len(s.ID))]
+	}
+	return s.Name
+}
+func logHTTP(ctx context.Context, status int) {
+	info, _ := ctx.Value(sourceLogKey{}).(sourceLog)
+	log.Printf("source_http status=%d platform=%s source=%q quality=%s", status, info.platform, info.name, info.quality)
 }
 func lxRequest(ctx context.Context, args []any) any {
 	if len(args) != 3 {
@@ -175,6 +206,12 @@ func lxRequest(ctx context.Context, args []any) any {
 		return nil
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 400 {
+		logHTTP(ctx, res.StatusCode)
+	}
+	if res.StatusCode == 403 || res.StatusCode == 404 {
+		return M{"statusCode": res.StatusCode, "statusMessage": res.Status, "body": "", "headers": M{}}
+	}
 	b, e := limited(res.Body, 2<<20)
 	if e != nil {
 		return nil
@@ -183,9 +220,7 @@ func lxRequest(ctx context.Context, args []any) any {
 	if json.Unmarshal(b, &val) != nil {
 		val = string(b)
 	}
-	if res.StatusCode >= 400 {
-		log.Printf("source_http status=%d", res.StatusCode)
-	}
+
 	return M{"body": val, "statusCode": res.StatusCode, "statusMessage": res.Status, "headers": M{"content-type": res.Header.Get("Content-Type")}}
 }
 
@@ -282,6 +317,13 @@ func launchJS(parent context.Context, script string, song M, jobs chan ticket) (
 	scanner.Buffer(make([]byte, 8192), 2<<20)
 	var reply chan string
 	var lastHTTP int
+	requestCtx := ctx
+	var denied *time.Timer
+	defer func() {
+		if denied != nil {
+			denied.Stop()
+		}
+	}()
 	sent := false
 	for count := 0; count < 30 && scanner.Scan(); count++ {
 		var m struct {
@@ -304,6 +346,7 @@ func launchJS(parent context.Context, script string, song M, jobs chan ticket) (
 					return "", ctx.Err()
 				}
 				song = t.song
+				requestCtx = context.WithValue(ctx, sourceLogKey{}, t.ctx.Value(sourceLogKey{}))
 				timer.Reset(125 * time.Second)
 				stop := context.AfterFunc(t.ctx, cancel)
 				defer stop()
@@ -323,9 +366,18 @@ func launchJS(parent context.Context, script string, song M, jobs chan ticket) (
 		} else if len(m.Request) > 0 {
 			var response any
 			if sent && song != nil {
-				response = lxRequest(ctx, m.Request)
+				if denied != nil {
+					denied.Stop()
+					denied = nil
+				}
+				response = lxRequest(requestCtx, m.Request)
 				if res, ok := response.(M); ok {
 					lastHTTP, _ = res["statusCode"].(int)
+					if lastHTTP == 403 || lastHTTP == 404 {
+						// Let composite sources handle the status and request a backup.
+						// A script that never settles must not consume the full budget.
+						denied = time.AfterFunc(400*time.Millisecond, cancel)
+					}
 				}
 			}
 			writer.Encode(M{"response": []any{m.Request[0], response == nil, response}})
@@ -340,6 +392,7 @@ func launchJS(parent context.Context, script string, song M, jobs chan ticket) (
 	return "", fail("脚本加载或解析失败")
 }
 func (s Source) parse(ctx context.Context, t Track, quality string) (string, error) {
+	ctx = context.WithValue(ctx, sourceLogKey{}, sourceLog{s.logName(), t.Platform, quality})
 	if s.Kind == "JS" {
 		info := M{"songmid": t.ID, "id": t.ID, "hash": t.Hash, "copyrightId": t.ID, "name": t.Title, "singer": t.Artist, "albumName": t.Album, "interval": fmt.Sprintf("%02d:%02d", t.Duration/60, t.Duration%60), "source": t.Platform, "_types": M{}}
 		song := M{"source": t.Platform, "action": "musicUrl", "info": M{"type": quality, "musicInfo": info}}
@@ -376,10 +429,11 @@ func (s Source) parse(ctx context.Context, t Track, quality string) (string, err
 		return "", e
 	}
 	defer res.Body.Close()
-	b, e := limited(res.Body, 65536)
 	if res.StatusCode != 200 {
+		logHTTP(ctx, res.StatusCode)
 		return "", fmt.Errorf("来源 HTTP %d", res.StatusCode)
 	}
+	b, e := limited(res.Body, 65536)
 	if e != nil {
 		return "", fail("来源响应读取失败")
 	}

@@ -24,6 +24,7 @@ type pcmFrame struct {
 	err  error
 }
 type songFrames struct {
+	cancel context.CancelFunc
 	stream *Stream
 	frames chan pcmFrame
 	first  bool
@@ -106,7 +107,7 @@ func (a *App) register(s *Stream) string {
 	a.streams[path] = s
 	return path
 }
-func (p *Player) startOutput(s *Stream, source string) error {
+func (p *Player) openOutput(s *Stream) (*Stream, error) {
 	o := p.session
 	var dispatch *Stream
 	if o == nil {
@@ -115,7 +116,7 @@ func (p *Player) startOutput(s *Stream, source string) error {
 		p.session = o
 		if p.output == "pulse" {
 			if p.sink == "" {
-				return fail("未选择音频端点")
+				return nil, fail("未选择音频端点")
 			}
 			o.sink = p.sink
 			p.path = "pulse:" + id()
@@ -129,7 +130,7 @@ func (p *Player) startOutput(s *Stream, source string) error {
 			if p.startup != nil {
 				dispatch = transport
 			} else if err := p.dispatch(transport, false); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		var timeout <-chan time.Time
@@ -138,7 +139,47 @@ func (p *Player) startOutput(s *Stream, source string) error {
 		}
 		go o.run(timeout)
 	}
-	song := &songFrames{stream: s, frames: make(chan pcmFrame, 15)}
+	return dispatch, nil
+}
+
+// Once pause has been acknowledged the receiver can connect while the
+// actual recording is still being selected. No fake song is enqueued.
+func (p *Player) primeRadio(v *voiceStartup) {
+	if p.session != nil || p.output != "radio" || !p.a.hasSource() {
+		return
+	}
+	transport, err := p.openOutput(&Stream{label: v.label, start: v.start})
+	if err != nil || transport == nil {
+		return
+	}
+	p.log(v.label, "连续流预连接 · 等待选曲时静音保活", v.start)
+	go func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.startup != v || p.session != transport.radio || v.ctx.Err() != nil {
+			return
+		}
+		err := p.dispatch(transport, false)
+		if err == nil || p.startup != v || p.session != transport.radio || transport.radio.listener.Load() {
+			return
+		}
+		if transport.radio.song == nil {
+			p.closeOutput()
+			p.log(v.label, "预连接未成功 · 音频就绪后重试", v.start)
+		} else {
+			p.failed(v.label, err.Error(), v.start)
+		}
+	}()
+}
+
+func (p *Player) startOutput(s *Stream, source string) error {
+	dispatch, err := p.openOutput(s)
+	if err != nil {
+		return err
+	}
+	o := p.session
+	ctx, cancel := context.WithCancel(s.ctx)
+	song := &songFrames{cancel: cancel, stream: s, frames: make(chan pcmFrame, 15)}
 	o.song = song
 	p.status = "缓冲中"
 	mode := "容器连续流 · HTTP 降级"
@@ -146,7 +187,7 @@ func (p *Player) startOutput(s *Stream, source string) error {
 		mode = "容器推送 · 音频端点"
 	}
 	p.log(s.label, mode+" · "+source, s.start)
-	go song.decode()
+	go song.decode(ctx)
 	// A speaker may wait for audio before acknowledging the cloud call.
 	// Release the device lock in dispatch only after wiring up the decoder.
 	if dispatch != nil {
@@ -157,7 +198,7 @@ func (p *Player) startOutput(s *Stream, source string) error {
 	return nil
 }
 
-func (s *Stream) decodeInput() (io.ReadCloser, error) {
+func (s *Stream) decodeInput(ctx context.Context) (io.ReadCloser, error) {
 	if s.file == "@test" {
 		b, e := embedded.ReadFile("assets/test.mp3")
 		return io.NopCloser(bytes.NewReader(b)), e
@@ -174,7 +215,7 @@ func (s *Stream) decodeInput() (io.ReadCloser, error) {
 		return struct {
 			io.Reader
 			io.Closer
-		}{io.NewSectionReader(growingReader{g, f, s.ctx}, 0, g.size), f}, nil
+		}{io.NewSectionReader(growingReader{g, f, ctx}, 0, g.size), f}, nil
 	}
 	if s.file != "" {
 		if s.file == s.cache {
@@ -182,7 +223,7 @@ func (s *Stream) decodeInput() (io.ReadCloser, error) {
 		}
 		return os.OpenInRoot(s.p.a.dir+"/music", s.file)
 	}
-	res, e := external(s.ctx, s.remote, "GET", nil, nil)
+	res, e := external(ctx, s.remote, "GET", nil, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -192,9 +233,10 @@ func (s *Stream) decodeInput() (io.ReadCloser, error) {
 	}
 	return res.Body, nil
 }
-func (t *songFrames) decode() {
+func (t *songFrames) decode(ctx context.Context) {
+	defer t.cancel()
 	defer close(t.frames)
-	ctx := t.stream.ctx
+
 	emit := func(v pcmFrame) bool {
 		select {
 		case t.frames <- v:
@@ -203,13 +245,18 @@ func (t *songFrames) decode() {
 			return false
 		}
 	}
-	in, e := t.stream.decodeInput()
+	in, e := t.stream.decodeInput(ctx)
 	if e != nil {
 		emit(pcmFrame{err: fail("无法读取音频")})
 		return
 	}
 	defer in.Close()
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "pipe", "-format_whitelist", "mp3,flac,wav,aac,ogg,mov,matroska,webm,asf", "-i", "pipe:0", "-vn", "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1")
+	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "pipe", "-format_whitelist", "mp3,flac,wav,aac,ogg,mov,matroska,webm,asf", "-i", "pipe:0"}
+	if t.stream.offset > 0 {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", float64(t.stream.offset)/1000))
+	}
+	args = append(args, "-vn", "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1")
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	cmd.Stdin = in
 	stdout, e := cmd.StdoutPipe()
 	if e != nil || cmd.Start() != nil {
@@ -232,7 +279,7 @@ func (t *songFrames) decode() {
 	}
 	err := cmd.Wait()
 	seconds := int(size / (48000 * 4))
-	if ctx.Err() == nil && (err != nil || size == 0 || t.stream.t.Duration > 30 && seconds+max(8, t.stream.t.Duration/10) < t.stream.t.Duration) {
+	if ctx.Err() == nil && (err != nil || size == 0 || shortAudio(seconds+int(t.stream.offset/1000), t.stream.t.Duration)) {
 		emit(pcmFrame{err: fail("解码失败或音频被截断，请检查来源")})
 	}
 }
@@ -254,6 +301,7 @@ func (o *outputSession) serve(w *audioWriter, r *http.Request) {
 		f.Flush()
 	}
 	close(o.attached)
+	log.Printf("radio device=%q event=connected", o.p.dev.Name)
 	stop := context.AfterFunc(r.Context(), func() { o.fail("连续流连接已断开，请重新播放") })
 	defer stop()
 	buf := make([]byte, 8192)
@@ -280,8 +328,12 @@ func (o *outputSession) confirmAudio() {
 	p := o.p
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.session == o {
+		p.misses = 0
+	}
 	if p.session == o && p.startup != nil && o.song != nil && o.song.first && p.started(time.Now()) {
 		p.status = "播放中"
+		p.preloadNext(o.song.stream)
 	}
 }
 func (o *outputSession) fail(message string) {
@@ -291,10 +343,31 @@ func (o *outputSession) fail(message string) {
 	if p.session != o || o.ctx.Err() != nil {
 		return
 	}
+	if o.transport != nil {
+		if !o.listener.Load() && p.startup == nil {
+			p.diagnoseMissing(o.transport)
+		}
+		log.Printf("radio device=%q event=disconnect attached=%t has_song=%t reason=%q", p.dev.Name, o.listener.Load(), o.song != nil, message)
+	}
+	if v := p.startup; v != nil && v.reused && o.transport != nil && o.song != nil && v.ctx.Err() == nil {
+		// A wake-up can close the previous HTTP request just after selection.
+		// Reconnect only the lost transport, once, under the original deadline.
+		v.reused = false
+		s := o.song.stream
+		o.song.cancel()
+		p.closeOutput()
+		p.elapsed = 0
+		p.log(v.label, "旧连续流在切歌时断开 · 重新连接一次", v.start)
+		if e := p.startOutput(s, "重新连接"); e != nil && p.startup == v {
+			p.failed(v.label, e.Error(), v.start)
+		}
+		return
+	}
 	if p.startup != nil && o.song == nil {
+		p.startup.reused = false
 		// The previous connection can disappear while selecting a replacement.
 		p.closeOutput()
-		p.log(p.pendingLabel, message+" · 新曲将重新连接", p.startup.start)
+		p.log(p.pendingLabel, "连续流断开 · 保留本次选曲，音频就绪后重连", p.startup.start)
 		return
 	}
 	p.failed(p.pendingLabel, message, time.Now())
@@ -378,7 +451,7 @@ func (o *outputSession) nextFrame() ([]byte, *songFrames, bool) {
 	select {
 	case frame, ok := <-song.frames:
 		if frame.err != nil {
-			p.failed(s.label, frame.err.Error(), s.start)
+			o.recoverSong(s, frame.err.Error())
 			return nil, nil, false
 		}
 		if !ok {
@@ -402,9 +475,7 @@ func (o *outputSession) nextFrame() ([]byte, *songFrames, bool) {
 			song.last = time.Now()
 		}
 		if p.startup == nil && time.Since(song.last) > 10*time.Second {
-			p.invalidate()
-			p.status = "解码或上游超时"
-			p.log(s.label, p.status, s.start)
+			o.recoverSong(s, "解码或上游超时")
 		}
 		return nil, nil, false
 	}
@@ -428,6 +499,9 @@ func (o *outputSession) advance(song *songFrames, n int) {
 	}
 	song.first = true
 	s := song.stream
+	if p.startup == nil {
+		p.preloadNext(s)
+	}
 	if s.sourceID != "" {
 		p.a.db.Exec("insert into pulls(id,n) values(?,1) on conflict(id) do update set n=n+1", s.sourceID)
 	}

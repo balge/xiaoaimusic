@@ -9,7 +9,11 @@ import (
 
 func (p *Player) voicePool(ctx context.Context, q string) []Track {
 	if q != "" {
-		return p.a.voiceSearch(ctx, q)
+		rows := p.a.voiceSearch(ctx, q)
+		if artist, title := songHint(q); artist != "" && title == "" {
+			p.prioritizeReady(rows)
+		}
+		return rows
 	}
 	p.mu.Lock()
 	library := p.a.local()

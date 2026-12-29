@@ -325,11 +325,12 @@ func (p *Player) poll() {
 			}
 			last = r.Time
 			active = time.Now()
+			log.Printf("dialogue device=%q utterance_at=%d detected_at=%d detection_ms=%d poll_delay_ms=%d", p.dev.Name, r.Time, now, now-r.Time, delay.Milliseconds())
 			p.voice(r.Query)
 		}
-		delay = 2 * time.Second
+		delay = time.Second
 		if time.Since(active) < 12*time.Second {
-			delay = 800 * time.Millisecond
+			delay = 500 * time.Millisecond
 		}
 	}
 }

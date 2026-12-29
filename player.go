@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"strconv"
 	"sync"
 	"time"
@@ -20,6 +21,8 @@ type Player struct {
 	mode, status, warning, path string
 	pendingLabel                string
 	startup                     *voiceStartup
+	ready                       *readyLink
+	misses                      int
 	output, sink                string
 	session                     *outputSession
 	elapsed                     int64
@@ -311,9 +314,12 @@ func (p *Player) beginRequest(t Track, q string, voice bool, request string) {
 	start := time.Now()
 	previous := p.pendingLabel
 	replacing := p.starting()
-	if p.session != nil && (p.session.transport == nil || p.session.transport.delivered.Load()) {
+	if p.session != nil && (p.session.transport == nil || p.session.listener.Load()) {
 		p.resetTrack()
 		p.session.song = nil
+		if p.session.transport != nil {
+			log.Printf("radio device=%q event=reuse", p.dev.Name)
+		}
 		p.session.paused = false
 	} else {
 		p.invalidate()
@@ -359,23 +365,36 @@ func (p *Player) beginRequest(t Track, q string, voice bool, request string) {
 		var source string
 		var err error
 		if voice {
-			if interrupt {
-				_, e := p.sendContext(attempt, "pause", "voice_interrupt")
-				if attempt.Err() != nil {
-					return
-				}
-				if startup != nil {
+			var paused chan struct{}
+			if interrupt && startup != nil {
+				paused = make(chan struct{})
+				go func() {
+					defer close(paused)
+					called := time.Now()
+					log.Printf("voice device=%q interrupt_at=%d since_detection_ms=%d", p.dev.Name, called.UnixMilli(), called.Sub(start).Milliseconds())
+					_, e := p.sendContext(attempt, "pause", "voice_interrupt")
 					p.mu.Lock()
-					if p.startup != startup {
-						p.mu.Unlock()
+					defer p.mu.Unlock()
+					if p.startup != startup || attempt.Err() != nil {
 						return
 					}
 					startup.paused = e == nil
-					p.mu.Unlock()
+					log.Printf("voice device=%q pause_ack=%t pause_ms=%d", p.dev.Name, e == nil, time.Since(called).Milliseconds())
 					if e != nil {
 						p.log(label, "暂停未确认 · 继续尝试容器播放", start)
 					}
-				} else if _, e2 := p.sendContext(attempt, "stop", "voice_interrupt"); e != nil && e2 != nil {
+					p.primeRadio(startup)
+				}()
+				// Give pause a head start, never serialize cloud latency with lookup.
+				select {
+				case <-paused:
+				case <-time.After(10 * time.Millisecond):
+				case <-attempt.Done():
+					return
+				}
+			} else if interrupt {
+				_, e := p.sendContext(attempt, "pause", "voice_interrupt")
+				if _, e2 := p.sendContext(attempt, "stop", "voice_interrupt"); e != nil && e2 != nil {
 					problem("无法打断原生播放")
 					return
 				}
@@ -388,6 +407,13 @@ func (p *Player) beginRequest(t Track, q string, voice bool, request string) {
 				p.traceCandidates(label, q, found, start)
 			}
 			stream, source, err = p.selectVoiceFor(attempt, ctx, q, label, found, start)
+			if paused != nil {
+				select {
+				case <-paused:
+				case <-attempt.Done():
+					return
+				}
+			}
 		} else {
 			p.log(label, "选中 · "+t.Platform+" · "+t.Artist+" / "+t.Title, start)
 			stream, source, err = p.resolveTrack(ctx, t)
@@ -397,6 +423,7 @@ func (p *Player) beginRequest(t Track, q string, voice bool, request string) {
 			return
 		}
 		t = stream.t
+		stream.variants = alternatives(t, found)
 		stream.label = label
 		stream.p = p
 		stream.gen = gen
@@ -409,7 +436,8 @@ func (p *Player) beginRequest(t Track, q string, voice bool, request string) {
 			return
 		}
 		if startup != nil {
-			startup.commit = func() { p.enqueueVoice(t, q, label, found, start) }
+			startup.selected = t
+			startup.commit = func(selected Track) { p.enqueueVoice(selected, q, label, found, start) }
 		}
 		if p.managed() {
 			if err := p.startOutput(stream, source); err != nil {
