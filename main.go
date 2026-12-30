@@ -112,10 +112,11 @@ func newApp(dir, keys string) *App {
 		panic(e)
 	}
 	db.SetMaxOpenConns(1)
-	_, e = db.Exec("pragma journal_mode=WAL; create table if not exists kv(key text primary key,value text); create table if not exists events(id integer primary key, at integer, device text, query text, detail text, ms integer); create table if not exists pulls(id text primary key,n integer default 0); create table if not exists sources(id text primary key, name text, body text, enabled integer, ok integer default 0, bad integer default 0);")
+	_, e = db.Exec("pragma journal_mode=WAL; create table if not exists kv(key text primary key,value text); create table if not exists events(id integer primary key, at integer, device text, query text, detail text, ms integer); create table if not exists pulls(id text primary key,n integer default 0); create table if not exists sources(id text primary key, name text, body text, enabled integer, ok integer default 0, bad integer default 0, auto integer default 0);")
 	if e != nil {
 		panic(e)
 	}
+	db.Exec("alter table sources add column auto integer default 0")
 	a := &App{dir: dir, db: db, key: k, sessions: map[string]time.Time{}, players: map[string]*Player{}, streams: map[string]*Stream{}}
 	if a.get("password") == "" {
 		a.setup = env("SETUP_CODE", id()[:12])
@@ -163,7 +164,7 @@ func (a *App) state() M {
 		logs = append(logs, M{"time": t, "device": d, "query": q, "detail": s, "ms": ms})
 	}
 	rows.Close()
-	return M{"timeout": int(a.platformTimeout() / time.Second), "devices": ds, "logs": logs, "base": a.get("base"), "sources": a.sources(false), "qr": a.qr, "login": a.loginState, "connected": a.mi != nil, "wide": a.get("wide") == "1", "quality": envDefault(a.get("quality"), "320k")}
+	return M{"timeout": int(a.platformTimeout() / time.Second), "devices": ds, "logs": logs, "base": a.get("base"), "sources": a.sources(false), "qr": a.qr, "login": a.loginState, "connected": a.mi != nil, "wide": a.get("wide") == "1", "quality": envDefault(a.get("quality"), "320k"), "rotation": a.rotation()}
 }
 func envDefault(s, d string) string {
 	if s != "" {
@@ -173,7 +174,7 @@ func envDefault(s, d string) string {
 }
 
 type Request struct {
-	Timeout                                                         *int
+	Timeout, Count, Hours                                           *int
 	Action, Code, Password, Device, Value, Name, ID, Query, Quality string
 	Enabled                                                         bool
 	Track                                                           Track
@@ -261,6 +262,11 @@ func (a *App) api(w http.ResponseWriter, r *http.Request, v Request) (any, error
 		a.set("quality", v.Quality)
 	case "source", "delete", "toggle":
 		return M{}, a.changeSource(v)
+	case "rotation":
+		return M{}, a.saveRotation(v)
+	case "rotate":
+		go a.rotateSources(context.Background())
+		return M{}, nil
 	case "qr", "refresh", "disconnect":
 		return M{}, a.account(v.Action)
 	case "search":
@@ -331,6 +337,7 @@ func main() {
 	}
 	a := newApp(env("DATA", "data"), env("KEYS", "keys"))
 	a.preheat()
+	go a.rotationLoop()
 	s := http.Server{Addr: ":" + env("PORT", "18765"), Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Print("小爱播放 ", s.Addr)
 	log.Fatal(s.ListenAndServe())

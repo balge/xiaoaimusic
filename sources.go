@@ -20,7 +20,7 @@ import (
 
 type Source struct {
 	ID, Name, Kind  string
-	Enabled         bool
+	Enabled, Auto   bool
 	OK, Bad, Pulled int
 	body            string
 }
@@ -31,7 +31,7 @@ func (a *App) hasSource() bool {
 }
 func (a *App) sources(active bool) []Source {
 	list := []Source{}
-	rows, e := a.db.Query("select id,name,body,enabled,ok,bad,coalesce((select n from pulls where pulls.id=sources.id),0) from sources order by ok-bad desc")
+	rows, e := a.db.Query("select id,name,body,enabled,ok,bad,auto,coalesce((select n from pulls where pulls.id=sources.id),0) from sources order by ok-bad desc")
 	if e != nil {
 		return list
 	}
@@ -39,7 +39,7 @@ func (a *App) sources(active bool) []Source {
 	for rows.Next() {
 		var s Source
 		var body string
-		rows.Scan(&s.ID, &s.Name, &body, &s.Enabled, &s.OK, &s.Bad, &s.Pulled)
+		rows.Scan(&s.ID, &s.Name, &body, &s.Enabled, &s.OK, &s.Bad, &s.Auto, &s.Pulled)
 		s.Kind = "JS"
 		s.body = a.open(body)
 		if strings.HasPrefix(s.body, "http") {
@@ -142,7 +142,7 @@ func external(ctx context.Context, s, method string, h map[string]string, body i
 		}
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", "XiaoaiMusic/0.1.7 (Linux; audio client)")
+		req.Header.Set("User-Agent", "XiaoaiMusic/0.1.8 (Linux; audio client)")
 	}
 	return client.Do(req)
 }

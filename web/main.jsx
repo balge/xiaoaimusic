@@ -629,6 +629,72 @@ function Home({ logout }) {
           )}
           {tab === 3 && (
             <>
+              <form
+                className="stack"
+                onSubmit={form(({ rotateOn, rotateCount, rotateHours }) =>
+                  run(
+                    "rotation",
+                    {
+                      enabled: !!rotateOn,
+                      count: Number(rotateCount),
+                      hours: Number(rotateHours),
+                    },
+                    "已保存轮换设置",
+                  ),
+                )}
+              >
+                <label>
+                  <input
+                    type="checkbox"
+                    name="rotateOn"
+                    defaultChecked={s.rotation?.Enabled}
+                  />{" "}
+                  自动轮换音源（安禾音源监测站）
+                </label>
+                <p>
+                  按监测站最新检测结果排名（QQ/网易云优先、延迟与近期稳定性计入），自动选取最好的音源导入并替换上一批自动音源，手动添加的不受影响。
+                  {s.rotation?.Last
+                    ? ` 上次轮换 ${new Date(s.rotation.Last * 1000).toLocaleString()}。`
+                    : ""}
+                  {s.rotation?.Status ? ` ${s.rotation.Status}` : ""}
+                </p>
+                <label>
+                  每次选取源数量（1–5）
+                  <input
+                    required
+                    type="number"
+                    min="1"
+                    max="5"
+                    step="1"
+                    name="rotateCount"
+                    defaultValue={s.rotation?.Count ?? 2}
+                  />
+                </label>
+                <label>
+                  拉取间隔（小时，1–168）
+                  <input
+                    required
+                    type="number"
+                    min="1"
+                    max="168"
+                    step="1"
+                    name="rotateHours"
+                    defaultValue={s.rotation?.Hours ?? 4}
+                  />
+                </label>
+                <button className="primary">
+                  <CircleCheck />
+                  保存轮换设置
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    run("rotate", {}, "已开始拉取，稍后刷新查看")
+                  }
+                >
+                  立即拉取一次
+                </button>
+              </form>
               <p>仅导入有权使用的来源。上传脚本或填写公开 HTTPS 服务地址。</p>
               <form
                 className="stack"
@@ -678,7 +744,9 @@ function Home({ logout }) {
                   <div className="grow">
                     <b>{x.Name}</b>
                     <small>
-                      {x.Kind} · 解析 {x.OK} · 已发首包 {x.Pulled} · 失败{" "}
+                      {x.Kind}
+                      {x.Auto ? " · 自动轮换" : ""} · 解析 {x.OK} · 已发首包{" "}
+                      {x.Pulled} · 失败{" "}
                       {x.Bad}
                     </small>
                   </div>
