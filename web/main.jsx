@@ -792,10 +792,16 @@ function Home({ logout }) {
           {tab === 5 && (
             <form
               className="stack"
-              onSubmit={form(({ value, wide, quality, timeout }) =>
+              onSubmit={form(({ value, wide, quality, timeout, failAction }) =>
                 run(
                   "settings",
-                  { value, enabled: !!wide, quality, timeout: Number(timeout) },
+                  {
+                    value,
+                    enabled: !!wide,
+                    quality,
+                    timeout: Number(timeout),
+                    failAction,
+                  },
                   "已保存",
                 ),
               )}
@@ -830,6 +836,13 @@ function Home({ logout }) {
                   <option value="128k">128 kbps</option>
                   <option value="320k">320 kbps</option>
                   <option value="flac">FLAC · 需设备支持</option>
+                </select>
+              </label>
+              <label>
+                起播失败时
+                <select name="failAction" defaultValue={s.failAction ?? "prompt"}>
+                  <option value="prompt">提示换一首歌（不回退原生）</option>
+                  <option value="native">回退小爱原生播放</option>
                 </select>
               </label>
               <label>

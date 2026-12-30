@@ -15,6 +15,7 @@ func voiceDevice(t *testing.T, status string) (*Player, chan speakerRequest, cha
 	t.Helper()
 	p, sent := simulatedOH2(t)
 	p.a.set("timeout", "1")
+	p.a.set("fail_action", "native")
 	cloud := http.DefaultTransport
 	actions := make(chan string, 20)
 	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
@@ -26,6 +27,9 @@ func voiceDevice(t *testing.T, status string) (*Player, chan speakerRequest, cha
 		json.Unmarshal([]byte(r.Form.Get("message")), &m)
 		if v, ok := m["action"].(string); ok {
 			actions <- v
+		}
+		if r.Form.Get("method") == "text_to_speech" {
+			actions <- "tts:" + str(m["text"])
 		}
 		if r.Form.Get("method") == "player_get_play_status" {
 			return response("application/json", enc(M{"code": 0, "data": M{"code": 0, "info": status}})), nil
@@ -340,4 +344,16 @@ func TestVoiceReplacementDuringHandoff(t *testing.T) {
 		t.Fatal(p.view())
 	}
 	p.voice("停止")
+}
+
+func TestVoiceTimeoutPrompt(t *testing.T) {
+	p, _, actions := voiceDevice(t, `{"status":2}`)
+	p.a.set("fail_action", "prompt")
+	p.voice("我要听歌")
+	checkAction(t, actions, "pause")
+	checkAction(t, actions, "tts:这首歌播放不了，换一首吧")
+	waitFor(t, func() bool { return strings.Contains(p.view()["status"].(string), "已提示换一首") })
+	if len(actions) > 0 {
+		t.Fatal("unexpected native resume")
+	}
 }

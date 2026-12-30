@@ -1,6 +1,6 @@
 {
   "name": "xiaoaimusic",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "面向家庭 NAS 的小爱音箱点歌服务。小爱负责语音识别，NAS 负责匹配歌曲、管理播放队列，并向音箱提供局域网音频地址。",
   "directories": {
     "doc": "docs"

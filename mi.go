@@ -236,12 +236,15 @@ func (p *Player) sendContext(ctx context.Context, cmd, arg string) (M, error) {
 	if p.mi == nil {
 		return nil, nil
 	}
-	method := "player_play_operation"
+	method, path := "player_play_operation", "mediaplayer"
 	if cmd == "pause" || cmd == "stop" || cmd == "play" {
 		log.Printf("control device=%q action=%s reason=%s", p.dev.Name, cmd, envDefault(arg, "playback_control"))
 	}
 	msg := M{"action": cmd, "media": "app_ios"}
 	switch cmd {
+	case "tts":
+		method, path = "text_to_speech", "mibrain"
+		msg = M{"text": arg}
 	case "status":
 		method = "player_get_play_status"
 		msg = M{"media": "app_ios"}
@@ -262,7 +265,7 @@ func (p *Player) sendContext(ctx context.Context, cmd, arg string) (M, error) {
 		Code int
 		Info string
 	}
-	e := p.mi.call(ctx, "/remote/ubus", url.Values{"method": {method}, "deviceId": {p.dev.ID}, "path": {"mediaplayer"}, "message": {enc(msg)}}, p.dev, &data)
+	e := p.mi.call(ctx, "/remote/ubus", url.Values{"method": {method}, "deviceId": {p.dev.ID}, "path": {path}, "message": {enc(msg)}}, p.dev, &data)
 	if e != nil {
 		return nil, e
 	}

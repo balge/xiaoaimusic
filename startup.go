@@ -20,6 +20,16 @@ type voiceStartup struct {
 	selected        Track
 	commit          func(Track)
 	reason          string
+	prompted        bool
+}
+
+// What to do when a taken-over voice request cannot start: prompt the
+// user to pick another song (default), or hand back to native playback.
+func (a *App) failAction() string {
+	if a.get("fail_action") == "native" {
+		return "native"
+	}
+	return "prompt"
 }
 
 func (p *Player) starting() bool {
@@ -69,6 +79,12 @@ func (p *Player) failed(label, msg string, start time.Time) {
 		if p.cancel != nil {
 			p.cancel()
 		}
+		if p.a.failAction() == "prompt" {
+			p.status = "播放失败"
+			p.log(v.label, msg+" · 提示换一首", v.start)
+			go p.promptFailure(v)
+			return
+		}
 		p.status = "等待音箱回退"
 		p.log(v.label, msg+" · "+p.status, v.start)
 		return
@@ -108,6 +124,15 @@ func (p *Player) expireStartup(v *voiceStartup) {
 		count = p.misses
 		reason = missing.missing()
 	}
+	if p.a.failAction() == "prompt" {
+		if v.reason == "" {
+			v.reason = reason
+		}
+		p.log(v.label, "容器起播超时 · "+reason+" · 提示换一首", v.start)
+		p.mu.Unlock()
+		p.promptFailure(v)
+		return
+	}
 	p.invalidate()
 	gen := p.serial
 	ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
@@ -139,6 +164,35 @@ func (p *Player) expireStartup(v *voiceStartup) {
 		}
 	case str(info["status"]) == "0" || str(info["status"]) == "3":
 		result = "音箱已停止 · 无可恢复的原生播放"
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.serial == gen && p.ctx.Err() == nil {
+		p.status = result
+		p.log(v.label, result, v.start)
+	}
+}
+
+// Stop container output and ask the speaker to prompt for another song
+// instead of resuming native playback. Runs without Player.mu held.
+func (p *Player) promptFailure(v *voiceStartup) {
+	p.mu.Lock()
+	if v.prompted || p.startup != v || p.ctx.Err() != nil {
+		p.mu.Unlock()
+		return
+	}
+	v.prompted = true
+	p.invalidate()
+	gen := p.serial
+	ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+	p.cancel = cancel
+	p.status = "播放失败 · 提示换一首"
+	p.mu.Unlock()
+	defer cancel()
+	_, err := p.sendContext(ctx, "tts", "这首歌播放不了，换一首吧")
+	result := "已提示换一首"
+	if err != nil {
+		result = "提示换一首失败 · " + err.Error()
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -164,7 +164,7 @@ func (a *App) state() M {
 		logs = append(logs, M{"time": t, "device": d, "query": q, "detail": s, "ms": ms})
 	}
 	rows.Close()
-	return M{"timeout": int(a.platformTimeout() / time.Second), "devices": ds, "logs": logs, "base": a.get("base"), "sources": a.sources(false), "qr": a.qr, "login": a.loginState, "connected": a.mi != nil, "wide": a.get("wide") == "1", "quality": envDefault(a.get("quality"), "320k"), "rotation": a.rotation()}
+	return M{"timeout": int(a.platformTimeout() / time.Second), "devices": ds, "logs": logs, "base": a.get("base"), "sources": a.sources(false), "qr": a.qr, "login": a.loginState, "connected": a.mi != nil, "wide": a.get("wide") == "1", "quality": envDefault(a.get("quality"), "320k"), "rotation": a.rotation(), "failAction": a.failAction()}
 }
 func envDefault(s, d string) string {
 	if s != "" {
@@ -174,10 +174,10 @@ func envDefault(s, d string) string {
 }
 
 type Request struct {
-	Timeout, Count, Hours                                           *int
-	Action, Code, Password, Device, Value, Name, ID, Query, Quality string
-	Enabled                                                         bool
-	Track                                                           Track
+	Timeout, Count, Hours                                                       *int
+	Action, Code, Password, Device, Value, Name, ID, Query, Quality, FailAction string
+	Enabled                                                                     bool
+	Track                                                                       Track
 }
 
 func (a *App) auth(w http.ResponseWriter, r *http.Request, v Request) (any, error) {
@@ -256,6 +256,12 @@ func (a *App) api(w http.ResponseWriter, r *http.Request, v Request) (any, error
 				return nil, fail("起播超时须为 1 到 120 秒")
 			}
 			a.set("timeout", strconv.Itoa(*v.Timeout))
+		}
+		if v.FailAction != "" {
+			if v.FailAction != "prompt" && v.FailAction != "native" {
+				return nil, fail("请选择起播失败处理方式")
+			}
+			a.set("fail_action", v.FailAction)
 		}
 		a.set("base", v.Value)
 		a.set("wide", map[bool]string{true: "1"}[v.Enabled])
