@@ -142,7 +142,7 @@ func (a *App) rotateSources(ctx context.Context) {
 	if !cfg.Enabled {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	fail := func(msg string) {
 		log.Print("音源轮换失败 ", msg)
@@ -180,7 +180,8 @@ func (a *App) rotateSources(ctx context.Context) {
 		return
 	}
 	type picked struct{ name, script string }
-	var list []picked
+	var list, fallback []picked
+	scanned := 0
 	for _, s := range doc.Sources {
 		if len(list) >= want {
 			break
@@ -197,7 +198,9 @@ func (a *App) rotateSources(ctx context.Context) {
 		if e != nil || r.StatusCode != 200 {
 			continue
 		}
-		if e := probeSource(ctx, string(b)); e != nil {
+		scanned++
+		passes, e := probeSource(ctx, string(b))
+		if passes == 0 {
 			log.Print("音源轮换跳过解析实测失败 ", s.Title, " ", e)
 			continue
 		}
@@ -208,7 +211,11 @@ func (a *App) rotateSources(ctx context.Context) {
 		if len([]rune(name)) > 100 {
 			name = string([]rune(name)[:100])
 		}
-		list = append(list, picked{name, string(b)})
+		if passes >= 2 {
+			list = append(list, picked{name, string(b)})
+		} else {
+			fallback = append(fallback, picked{name, string(b)})
+		}
 	}
 	if len(list) == 0 {
 		fail("候选音源全部下载或初始化失败，保留现有音源")
@@ -266,9 +273,9 @@ func (a *App) checkSourceHealth() {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		e := probeSource(ctx, s.body)
+		passes, e := probeSource(ctx, s.body)
 		cancel()
-		if e != nil {
+		if passes == 0 {
 			log.Print("音源健康检测失败 ", s.Name, " ", e, "，立即轮换")
 			a.rotateSources(context.Background())
 			return
@@ -280,24 +287,35 @@ func (a *App) checkSourceHealth() {
 // sandbox (some die on first parse, others return prompt-length audio).
 // Accept a rotated source only if both samples resolve here to audio
 // whose size plausibly matches the track duration.
-func probeSource(ctx context.Context, script string) error {
+func probeSource(ctx context.Context, script string) (int, error) {
 	samples := []Track{
 		{Platform: "tx", ID: "0039MnYb0qxYhV", Title: "晴天", Artist: "周杰伦", Album: "叶惠美", Duration: 269},
 		{Platform: "wy", ID: "5257138", Title: "屋顶", Artist: "周杰伦", Duration: 321},
 	}
 	src := Source{Kind: "JS", body: script}
+	passes := 0
+	var lastErr error
 	for _, t := range samples {
-		c, cancel := context.WithTimeout(ctx, 25*time.Second)
-		u, e := src.parse(c, t, "320k")
-		if e == nil && u != "" {
-			e = probeAudio(c, t, u)
+		var e error
+		for try := 0; try < 2; try++ {
+			c, cancel := context.WithTimeout(ctx, 12*time.Second)
+			u, err := src.parse(c, t, "320k")
+			if err == nil && u != "" {
+				err = probeAudio(c, t, u)
+			}
+			cancel()
+			e = err
+			if e == nil {
+				break
+			}
 		}
-		cancel()
 		if e != nil {
-			return e
+			lastErr = e
+		} else {
+			passes++
 		}
 	}
-	return nil
+	return passes, lastErr
 }
 
 func probeAudio(ctx context.Context, t Track, link string) error {

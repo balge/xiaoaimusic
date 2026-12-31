@@ -206,7 +206,9 @@ func (p *Player) candidates(ctx context.Context, q string, found []Track) iter.S
 // Resolve equivalent recordings together, never letting a faster cover
 // displace a preferred singer. Stagger requests so a cache hit needs no network.
 func (p *Player) resolveGroup(ctx, playback context.Context, rows []Track) (*Stream, string, error) {
-	attempt, stop := context.WithTimeout(ctx, p.a.platformTimeout())
+	// Cap one candidate well below the startup budget so a hung source
+	// cannot eat the whole window; the next candidate still gets a try.
+	attempt, stop := context.WithTimeout(ctx, min(p.a.platformTimeout(), 4500*time.Millisecond))
 	defer stop()
 	if len(rows) == 1 {
 		return p.resolveFor(attempt, playback, rows[0])
