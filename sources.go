@@ -142,7 +142,7 @@ func external(ctx context.Context, s, method string, h map[string]string, body i
 		}
 	}
 	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", "XiaoaiMusic/0.1.9 (Linux; audio client)")
+		req.Header.Set("User-Agent", "XiaoaiMusic/0.1.10 (Linux; audio client)")
 	}
 	return client.Do(req)
 }

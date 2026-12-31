@@ -187,8 +187,8 @@ func (a *App) rotateSources(ctx context.Context) {
 		if e != nil || r.StatusCode != 200 {
 			continue
 		}
-		if _, e := runJS(ctx, string(b), nil); e != nil {
-			log.Print("音源轮换跳过初始化失败 ", s.Title)
+		if !probeSource(ctx, string(b)) {
+			log.Print("音源轮换跳过解析实测失败 ", s.Title)
 			continue
 		}
 		name := strings.TrimSpace(s.Title)
@@ -240,4 +240,24 @@ func (a *App) rotationLoop() {
 		}
 		time.Sleep(time.Minute)
 	}
+}
+
+// Monitor init success does not prove a source can resolve in this
+// sandbox (some die on first parse). Accept a rotated source only if it
+// resolves at least one sample track here.
+func probeSource(ctx context.Context, script string) bool {
+	samples := []Track{
+		{Platform: "tx", ID: "0039MnYb0qxYhV", Title: "晴天", Artist: "周杰伦", Album: "叶惠美", Duration: 269},
+		{Platform: "wy", ID: "5257138", Title: "屋顶", Artist: "周杰伦", Duration: 321},
+	}
+	src := Source{Kind: "JS", body: script}
+	for _, t := range samples {
+		c, cancel := context.WithTimeout(ctx, 20*time.Second)
+		u, e := src.parse(c, t, "320k")
+		cancel()
+		if e == nil && u != "" {
+			return true
+		}
+	}
+	return false
 }
