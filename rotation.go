@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"sort"
 	"strconv"
@@ -187,8 +188,8 @@ func (a *App) rotateSources(ctx context.Context) {
 		if e != nil || r.StatusCode != 200 {
 			continue
 		}
-		if !probeSource(ctx, string(b)) {
-			log.Print("音源轮换跳过解析实测失败 ", s.Title)
+		if e := probeSource(ctx, string(b)); e != nil {
+			log.Print("音源轮换跳过解析实测失败 ", s.Title, " ", e)
 			continue
 		}
 		name := strings.TrimSpace(s.Title)
@@ -243,21 +244,66 @@ func (a *App) rotationLoop() {
 }
 
 // Monitor init success does not prove a source can resolve in this
-// sandbox (some die on first parse). Accept a rotated source only if it
-// resolves at least one sample track here.
-func probeSource(ctx context.Context, script string) bool {
+// sandbox (some die on first parse, others return prompt-length audio).
+// Accept a rotated source only if both samples resolve here to audio
+// whose size plausibly matches the track duration.
+func probeSource(ctx context.Context, script string) error {
 	samples := []Track{
 		{Platform: "tx", ID: "0039MnYb0qxYhV", Title: "晴天", Artist: "周杰伦", Album: "叶惠美", Duration: 269},
 		{Platform: "wy", ID: "5257138", Title: "屋顶", Artist: "周杰伦", Duration: 321},
 	}
 	src := Source{Kind: "JS", body: script}
 	for _, t := range samples {
-		c, cancel := context.WithTimeout(ctx, 20*time.Second)
+		c, cancel := context.WithTimeout(ctx, 25*time.Second)
 		u, e := src.parse(c, t, "320k")
-		cancel()
 		if e == nil && u != "" {
-			return true
+			e = probeAudio(c, t, u)
+		}
+		cancel()
+		if e != nil {
+			return e
 		}
 	}
-	return false
+	return nil
+}
+
+func probeAudio(ctx context.Context, t Track, link string) error {
+	res, e := external(ctx, link, "GET", map[string]string{"Range": "bytes=0-65535"}, nil)
+	if e != nil {
+		return e
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 && res.StatusCode != 206 {
+		// Some CDNs reject Range; retry plain and only read the head.
+		res.Body.Close()
+		res, e = external(ctx, link, "GET", nil, nil)
+		if e != nil {
+			return e
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			return fail("样本音频不可用")
+		}
+	}
+	size := res.ContentLength
+	if cr := res.Header.Get("Content-Range"); cr != "" {
+		if i := strings.LastIndex(cr, "/"); i >= 0 {
+			size, _ = strconv.ParseInt(cr[i+1:], 10, 64)
+		}
+	}
+	if size > 0 && !plausibleSize(t, size) {
+		return fail("样本音频长度不符")
+	}
+	head := make([]byte, 12)
+	n, _ := io.ReadFull(res.Body, head)
+	if n < 4 {
+		return fail("样本音频为空")
+	}
+	mp3 := string(head[:3]) == "ID3" || head[0] == 0xff && head[1]&0xe6 == 0xe2
+	flac := string(head[:4]) == "fLaC"
+	m4a := n >= 8 && string(head[4:8]) == "ftyp"
+	if !mp3 && !flac && !m4a && !strings.HasPrefix(res.Header.Get("Content-Type"), "audio/") {
+		return fail("样本音频格式不符")
+	}
+	return nil
 }
