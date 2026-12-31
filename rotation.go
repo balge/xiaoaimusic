@@ -25,6 +25,7 @@ type rotationConfig struct {
 	Enabled bool
 	Count   int
 	Hours   int
+	Health  int
 	Last    int64
 	Status  string
 }
@@ -39,11 +40,13 @@ func clamp(n, lo, hi, def int) int {
 func (a *App) rotation() rotationConfig {
 	count, _ := strconv.Atoi(a.get("rotate_count"))
 	hours, _ := strconv.Atoi(a.get("rotate_hours"))
+	health, _ := strconv.Atoi(a.get("rotate_health"))
 	last, _ := strconv.ParseInt(a.get("rotate_last"), 10, 64)
 	return rotationConfig{
 		Enabled: a.get("rotate_on") == "1",
 		Count:   clamp(count, 1, 5, 2),
 		Hours:   clamp(hours, 1, 168, 4),
+		Health:  clamp(health, 5, 1440, 30),
 		Last:    last,
 		Status:  a.get("rotate_status"),
 	}
@@ -53,9 +56,15 @@ func (a *App) saveRotation(v Request) error {
 	if v.Count == nil || v.Hours == nil || *v.Count < 1 || *v.Count > 5 || *v.Hours < 1 || *v.Hours > 168 {
 		return fail("轮换源数量须为 1–5 个，间隔须为 1–168 小时")
 	}
+	if v.Health != nil && (*v.Health < 5 || *v.Health > 1440) {
+		return fail("健康检测间隔须为 5–1440 分钟")
+	}
 	a.set("rotate_on", map[bool]string{true: "1"}[v.Enabled])
 	a.set("rotate_count", strconv.Itoa(*v.Count))
 	a.set("rotate_hours", strconv.Itoa(*v.Hours))
+	if v.Health != nil {
+		a.set("rotate_health", strconv.Itoa(*v.Health))
+	}
 	if v.Enabled {
 		go a.rotateSources(context.Background())
 	}
@@ -234,12 +243,36 @@ func (a *App) rotateSources(ctx context.Context) {
 }
 
 func (a *App) rotationLoop() {
+	lastHealth := time.Now()
 	for {
 		cfg := a.rotation()
 		if cfg.Enabled && time.Now().Unix()-cfg.Last >= int64(cfg.Hours)*3600 {
 			a.rotateSources(context.Background())
+			lastHealth = time.Now()
+		} else if cfg.Enabled && time.Since(lastHealth) >= time.Duration(cfg.Health)*time.Minute {
+			lastHealth = time.Now()
+			a.checkSourceHealth()
 		}
 		time.Sleep(time.Minute)
+	}
+}
+
+// Sources die between rotations. Probe only the current auto sources on
+// the health interval; any failure triggers an immediate rotation
+// instead of waiting for the next scheduled one.
+func (a *App) checkSourceHealth() {
+	for _, s := range a.sources(true) {
+		if !s.Auto || s.Kind != "JS" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		e := probeSource(ctx, s.body)
+		cancel()
+		if e != nil {
+			log.Print("音源健康检测失败 ", s.Name, " ", e, "，立即轮换")
+			a.rotateSources(context.Background())
+			return
+		}
 	}
 }
 

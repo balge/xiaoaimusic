@@ -631,13 +631,14 @@ function Home({ logout }) {
             <>
               <form
                 className="stack"
-                onSubmit={form(({ rotateOn, rotateCount, rotateHours }) =>
+                onSubmit={form(({ rotateOn, rotateCount, rotateHours, rotateHealth }) =>
                   run(
                     "rotation",
                     {
                       enabled: !!rotateOn,
                       count: Number(rotateCount),
                       hours: Number(rotateHours),
+                      health: Number(rotateHealth),
                     },
                     "已保存轮换设置",
                   ),
@@ -680,6 +681,18 @@ function Home({ logout }) {
                     step="1"
                     name="rotateHours"
                     defaultValue={s.rotation?.Hours ?? 4}
+                  />
+                </label>
+                <label>
+                  健康检测间隔（分钟，5–1440，坏了立即轮换）
+                  <input
+                    required
+                    type="number"
+                    min="5"
+                    max="1440"
+                    step="1"
+                    name="rotateHealth"
+                    defaultValue={s.rotation?.Health ?? 30}
                   />
                 </label>
                 <button className="primary">

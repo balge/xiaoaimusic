@@ -174,7 +174,7 @@ func envDefault(s, d string) string {
 }
 
 type Request struct {
-	Timeout, Count, Hours                                                       *int
+	Timeout, Count, Hours, Health                                               *int
 	Action, Code, Password, Device, Value, Name, ID, Query, Quality, FailAction string
 	Enabled                                                                     bool
 	Track                                                                       Track
